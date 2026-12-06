@@ -1,8 +1,9 @@
 """Run the bot's real simulation on the real liquidations it could have reached.
 
 Takes the events found by real_chain.py, keeps those still open after the bot's reaction
-time, and for each one asks the bot (contract injected into the chain state one block before
-the real liquidator acted) what it would have earned, using real DEX pools.
+time, and for each one asks the bot what it would have earned, using real DEX pools, with the
+contract injected into the chain state at the moment our transaction must have been sent to
+land before the real liquidator (reaction time before the winner's block).
 
 Usage: python research/execute_real.py <market> [reaction_seconds=6]
 Writes research/real/<market>_exec.json
@@ -41,7 +42,9 @@ def main(market: str, reaction: float = 6.0) -> None:
     def run(e):
         chain = Chain(cfg, force_virtual=True)
         engine = Engine(cfg, chain, Store(":memory:"))
-        block = e["block"] - 1
+        # State `need` blocks before the winner's block: to beat the winner we must have sent our
+        # transaction by then, so the liquidation has to be profitable already at that point.
+        block = e["block"] - 1 - need
         try:
             health = chain.health([e["user"]], block)[e["user"]]
             opp = engine.evaluate(e["user"], health[2], block=block, block_number=block)
@@ -54,7 +57,7 @@ def main(market: str, reaction: float = 6.0) -> None:
                 "route": opp.route.label, "bot_cover_usd": None}
 
     out = []
-    with ThreadPoolExecutor(4) as ex:
+    with ThreadPoolExecutor(3) as ex:
         for i, r in enumerate(ex.map(run, events)):
             out.append(r)
             if i % 25 == 0:
