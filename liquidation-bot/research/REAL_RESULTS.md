@@ -5,7 +5,27 @@ Tested December 2026 on five Aave v3 markets, using every real liquidation in th
 [REAL_RESULTS_TABLES.md](REAL_RESULTS_TABLES.md). Reproduce with `real_chain.py`,
 `real_report.py`, `execute_real.py` and `python -m liqbot -c research/configs/<market>.toml backtest`.
 
-## Answer
+## Update: with the fast engine (about 1 s reaction)
+
+The first answer below was measured for a bot reacting in 6-10 s. The fast engine reacts in
+about 1 s, so the same honest execution test was re-run on Arbitrum at 1 s and 2 s (random
+sample of 400 of the liquidations still open after that time; scaled to the month):
+
+| Reaction | Still open after it | Profitable for our bot (sample) | Estimated net in the 30 days |
+|---|---:|---:|---:|
+| 1 s | 2,754 | 142 of 400 | about **98,500 USD** |
+| 2 s | 2,214 | 105 of 400 | about **44,100 USD** |
+| 6 s | 1,417 | 11 of 150 | about 2,600 USD |
+
+Read with care:
+* **Almost all of it is from the crash at the end of the window** (December 4-5). On normal
+  days there was very little. The bot earns on sharp moves and sits idle otherwise.
+* **It is a sample estimate**: the three biggest trades are about a third of it.
+* It assumes we win every race we were early for, and that our reaction holds during the crash,
+  when RPCs are slowest.
+* The top liquidator's 67% share is out of reach either way (see [WINNERS.md](WINNERS.md)).
+
+## Answer (6-10 s reaction)
 
 **No market gave a reliable income to a bot like this one.** The only money it could have made
 came from the crash in the last three days of the window, on Arbitrum, and only if the bot reacts

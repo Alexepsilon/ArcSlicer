@@ -79,6 +79,7 @@ class ArbScanner:
         self.open: dict[str, dict] = {}  # key -> window row
         self.scans = 0
         self._vault: dict[str, tuple[int, float]] = {}
+        self.v2_reserves: dict[str, tuple[int, int]] = {}
 
     # --- pool discovery -----------------------------------------------------
     def discover(self) -> None:
@@ -132,6 +133,7 @@ class ArbScanner:
                 r0, r1 = int.from_bytes(data[:32], "big"), int.from_bytes(data[32:64], "big")
                 if not r0 or not r1:
                     continue
+                self.v2_reserves[p.address] = (r0, r1)
                 price = r1 / r0
             keep = 1 - p.fee / 1e6
             edges.setdefault((p.token0, p.token1), []).append((price * keep, p))
@@ -178,45 +180,60 @@ class ArbScanner:
         out.sort(key=lambda c: -c[0])
         return out[: self.cfg.arb_max_candidates]
 
-    def quote(self, legs, amounts: list[int], block: int) -> list[int | None]:
-        """Runs `amounts` through every leg with the exchanges' quoters (v3) or the v2 formula."""
-        current: list[int | None] = list(amounts)
-        for tin, tout, p in legs:
-            if p.kind == "v2":
-                calls = [(p.address, SEL["getReserves"])]
-                ok, data = self.chain.multicall(calls, block)[0]
-                r0, r1 = int.from_bytes(data[:32], "big"), int.from_bytes(data[32:64], "big")
-                rin, rout = (r0, r1) if tin == p.token0 else (r1, r0)
-                keep = 1_000_000 - p.fee
-                current = [None if a is None else (a * keep * rout) // (rin * 1_000_000 + a * keep) for a in current]
-                continue
-            calls = []
-            for a in current:
-                data = SEL["quote"] + _word(tin) + _word(tout) + (a or 0).to_bytes(32, "big") \
-                    + p.fee.to_bytes(32, "big") + bytes(32)
-                calls.append((p.quoter, data))
-            res = self.chain.multicall(calls, block)
-            current = [int.from_bytes(d[:32], "big") if ok and a else None for (ok, d), a in zip(res, current)]
+    def quote_many(self, loops: list, block: int) -> list[list[int | None]]:
+        """Runs each loop's trade sizes through its legs, all loops at once: one quoter
+        multicall per hop (v2 legs use the reserves read in this scan's block)."""
+        current = [list(amounts) for _, amounts in loops]
+        for hop in range(max(len(legs) for legs, _ in loops)):
+            calls, where = [], []
+            for li, (legs, _) in enumerate(loops):
+                if hop >= len(legs):
+                    continue
+                tin, tout, p = legs[hop]
+                if p.kind == "v2":
+                    r0, r1 = self.v2_reserves.get(p.address, (0, 0))
+                    rin, rout = (r0, r1) if tin == p.token0 else (r1, r0)
+                    keep = 1_000_000 - p.fee
+                    current[li] = [None if not a or not rin else (a * keep * rout) // (rin * 1_000_000 + a * keep)
+                                   for a in current[li]]
+                    continue
+                for ai, a in enumerate(current[li]):
+                    if a:
+                        calls.append((p.quoter, SEL["quote"] + _word(tin) + _word(tout) + a.to_bytes(32, "big")
+                                      + p.fee.to_bytes(32, "big") + bytes(32)))
+                        where.append((li, ai))
+                    else:
+                        current[li][ai] = None
+            if calls:
+                for (ok, data), (li, ai) in zip(self.chain.multicall(calls, block), where):
+                    current[li][ai] = int.from_bytes(data[:32], "big") if ok and len(data) >= 32 else None
         return current
 
-    def evaluate(self, legs, prices: dict, block: int, gas_usd: float) -> tuple[float, float] | None:
-        """Best (net USD, size USD) for a loop, or None if no size is profitable."""
-        start = legs[0][0]
-        r = self.chain.reserves[start]
-        usd_per_unit = prices[start] / self.chain.base_unit / 10**r.decimals
-        if not usd_per_unit:
-            return None
-        amounts = [int(s / usd_per_unit) for s in SIZES_USD]
-        outs = self.quote(legs, amounts, block)
-        best = None
-        for size, a, out in zip(SIZES_USD, amounts, outs):
-            if out is None:
-                continue
-            fee = 0 if self.vault_has(start, a) else a * 5 // 10_000  # Balancer 0%, else Aave 0.05%
-            net = (out - a - fee) * usd_per_unit - gas_usd * len(legs)
-            if best is None or net > best[0]:
-                best = (net, size)
-        return best
+    def evaluate_many(self, cands, prices: dict, block: int, gas_usd: float) -> list:
+        """[(legs, (best net USD, size USD))] for loops that are profitable at some size."""
+        loops, unit = [], []
+        for _, legs in cands:
+            r = self.chain.reserves[legs[0][0]]
+            usd_per_unit = prices[legs[0][0]] / self.chain.base_unit / 10**r.decimals
+            if usd_per_unit:
+                loops.append((legs, [int(sz / usd_per_unit) for sz in SIZES_USD]))
+                unit.append(usd_per_unit)
+        if not loops:
+            return []
+        outs = self.quote_many(loops, block)
+        found = []
+        for (legs, amounts), u, out in zip(loops, unit, outs):
+            best = None
+            for size, a, o in zip(SIZES_USD, amounts, out):
+                if o is None:
+                    continue
+                fee = 0 if self.vault_has(legs[0][0], a) else a * 5 // 10_000  # Balancer 0%, else Aave 0.05%
+                net = (o - a - fee) * u - gas_usd * len(legs)
+                if best is None or net > best[0]:
+                    best = (net, size)
+            if best:
+                found.append((legs, best))
+        return found
 
     def vault_has(self, token: str, amount: int) -> bool:
         if not self.cfg.balancer_vault:
@@ -227,7 +244,6 @@ class ArbScanner:
             self._vault[token] = (bal, time.time())
         return bal >= amount
 
-
     def scan(self) -> dict:
         t0 = time.time()
         block, prices = self.chain.tick()
@@ -237,16 +253,19 @@ class ArbScanner:
         native = prices[self.chain.native] / self.chain.base_unit
         # per hop ~130k gas plus a cushion for the rollup's L1 data fee
         gas_usd = 130_000 * gas_price / 1e18 * native + self.cfg.arb_l1_fee_usd / 4
+        unique, pool_sets = [], set()
+        for edge, legs in cands:  # the same loop from another start token is the same trade
+            ps = frozenset(p.address for _, _, p in legs)
+            if ps not in pool_sets:
+                pool_sets.add(ps)
+                unique.append((edge, legs))
         seen = {}
-        for edge, legs in cands:
-            key = "|".join(p.address[-6:] + ("" if t == p.token0 else "r") for t, _, p in legs)
-            if key in seen:
-                continue
-            res = self.evaluate(legs, prices, block, gas_usd)
-            if res and res[0] >= self.cfg.arb_min_profit:
+        for legs, (net, size) in self.evaluate_many(unique, prices, block, gas_usd):
+            if net >= self.cfg.arb_min_profit:
+                key = "|".join(p.address[-6:] + ("" if t == p.token0 else "r") for t, _, p in legs)
                 path = " > ".join([self.chain.reserves[legs[0][0]].symbol]
                                   + [f"{self.chain.reserves[t].symbol} ({p.dex} {p.fee / 1e4:g}%)" for _, t, p in legs])
-                seen[key] = (res, path, len(legs))
+                seen[key] = ((net, size), path, len(legs))
         self.track(seen, block, t0)
         self.scans += 1
         return dict(block=block, candidates=len(cands), profitable=len(seen), ms=int((time.time() - t0) * 1000))
