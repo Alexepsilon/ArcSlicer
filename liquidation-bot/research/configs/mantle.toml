@@ -1,0 +1,21 @@
+# Aave v3 on Mantle, for running the bot's backtest against real history.
+[chain]
+rpc_url = "https://rpc.mantle.xyz"
+chain_id = 5000
+wrapped_native = "0x78c1b0C915c4FAA5FffA6CAbf0219DA63d7f4cb8"   # WMNT
+hubs = ["0x09Bc4E0D864854c6aFB6eB9A9cdF58aC190D0dF9"]          # USDC
+
+[protocol]
+addresses_provider = "0xba50Cd2A20f6DA35D788639E581bca8d0B5d4D5f"
+
+[bot]
+mode = "paper"
+owner = "0x000000000000000000000000000000000000bEEF"
+db_path = "research/real/mantle_backtest.db"
+log_chunk = 10000
+min_profit = 0.5
+
+[[dex]]   # Agni Finance (PancakeSwap v3 fork) SwapRouter
+kind = "v3"
+router = "0x319B69888b0d11cEC22caA5034e25FfFBDc88421"
+fees = [500, 2500]

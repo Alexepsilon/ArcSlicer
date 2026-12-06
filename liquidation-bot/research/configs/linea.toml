@@ -1,0 +1,26 @@
+# Aave v3 on Linea, for running the bot's backtest against real history.
+[chain]
+rpc_url = "https://rpc.linea.build"
+chain_id = 59144
+wrapped_native = "0xe5D7C2a44FfDDf6b295A15c148167daaAf5Cf34f"   # WETH
+hubs = ["0x176211869cA2b568f2A7D4EE941E073a821EE1ff"]          # USDC
+
+[protocol]
+addresses_provider = "0x89502c3731F69DDC95B65753708A07F8Cd0373F4"
+
+[bot]
+mode = "paper"
+owner = "0x000000000000000000000000000000000000bEEF"
+db_path = "research/real/linea_backtest.db"
+log_chunk = 10000
+min_profit = 1.0
+
+[[dex]]   # Uniswap v3 SwapRouter02
+kind = "v3_02"
+router = "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a"
+fees = [500, 3000]
+
+[[dex]]   # PancakeSwap v3 SwapRouter
+kind = "v3"
+router = "0x1b81D678ffb9C0263b24A97847620C99d213eB14"
+fees = [100, 500]
