@@ -1,0 +1,20 @@
+# Aave v3 on Arbitrum, for testing the bot against real history.
+[chain]
+rpc_url = "https://arbitrum.gateway.tenderly.co"
+chain_id = 42161
+wrapped_native = "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1"   # WETH
+hubs = ["0xaf88d065e77c8cC2239327C5EDb3A432268e5831"]          # USDC
+
+[protocol]
+addresses_provider = "0xa97684ead0e402dC232d5A977953DF7ECBaB3CDb"
+
+[bot]
+mode = "paper"
+owner = "0x000000000000000000000000000000000000bEEF"
+db_path = "research/real/arbitrum_backtest.db"
+min_profit = 1.0
+
+[[dex]]   # Uniswap v3 SwapRouter02
+kind = "v3_02"
+router = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
+fees = [100, 500, 3000]

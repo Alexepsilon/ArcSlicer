@@ -1,0 +1,20 @@
+# Aave v3 on Base, for testing the bot against real history.
+[chain]
+rpc_url = "https://base.gateway.tenderly.co"
+chain_id = 8453
+wrapped_native = "0x4200000000000000000000000000000000000006"   # WETH
+hubs = ["0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]          # USDC
+
+[protocol]
+addresses_provider = "0xe20fCBdBfFC4Dd138cE8b2E6FBb6CB49777ad64D"
+
+[bot]
+mode = "paper"
+owner = "0x000000000000000000000000000000000000bEEF"
+db_path = "research/real/base_backtest.db"
+min_profit = 1.0
+
+[[dex]]   # Uniswap v3 SwapRouter02
+kind = "v3_02"
+router = "0x2626664c2603336E57B271c5C0b26F421741e481"
+fees = [100, 500, 3000]

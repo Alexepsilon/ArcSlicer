@@ -7,3 +7,4 @@ __pycache__/
 *.db-shm
 config.toml
 demo.toml
+research/real/*.log
