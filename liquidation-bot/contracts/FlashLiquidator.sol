@@ -20,7 +20,9 @@ contract FlashLiquidator {
     uint8 internal constant SWAP_V3_02 = 2; // UniswapV3 SwapRouter02 (no deadline), packed path
 
     struct Params {
-        address flashPool; // pool that lends the debt asset (usually the same as `pool`)
+        // Who lends the debt asset. Equal to `pool`: Aave flashLoanSimple (0.05% fee on Aave v3).
+        // Anything else: a Balancer-V2-style vault (flashLoan / receiveFlashLoan, currently 0% fee).
+        address flashPool;
         address pool; // pool holding the position to liquidate
         address collateral;
         address debt;
@@ -51,7 +53,15 @@ contract FlashLiquidator {
         uint256 balanceBefore = IERC20(p.debt).balanceOf(address(this));
 
         _activeFlashPool = p.flashPool;
-        IAavePool(p.flashPool).flashLoanSimple(address(this), p.debt, p.debtToCover, abi.encode(p), 0);
+        if (p.flashPool == p.pool) {
+            IAavePool(p.flashPool).flashLoanSimple(address(this), p.debt, p.debtToCover, abi.encode(p), 0);
+        } else {
+            address[] memory tokens = new address[](1);
+            uint256[] memory amounts = new uint256[](1);
+            tokens[0] = p.debt;
+            amounts[0] = p.debtToCover;
+            IBalancerVault(p.flashPool).flashLoan(address(this), tokens, amounts, abi.encode(p));
+        }
         _activeFlashPool = address(0);
 
         uint256 balanceAfter = IERC20(p.debt).balanceOf(address(this));
@@ -75,8 +85,27 @@ contract FlashLiquidator {
         bytes calldata data
     ) external returns (bool) {
         if (msg.sender != _activeFlashPool || initiator != address(this)) revert BadCallback();
-        Params memory p = abi.decode(data, (Params));
+        _liquidateAndSwap(abi.decode(data, (Params)), asset, amount);
+        // The pool pulls amount + premium after this returns; if the swap did not
+        // produce enough, that pull reverts the whole transaction.
+        _approve(asset, msg.sender, amount + premium);
+        return true;
+    }
 
+    /// @notice Balancer flash-loan callback. The loan must be sent back before returning.
+    function receiveFlashLoan(
+        address[] calldata tokens,
+        uint256[] calldata amounts,
+        uint256[] calldata fees,
+        bytes calldata data
+    ) external {
+        // The vault only calls the recipient that asked, and only we ask, while _activeFlashPool is set.
+        if (msg.sender != _activeFlashPool || _activeFlashPool == address(0)) revert BadCallback();
+        _liquidateAndSwap(abi.decode(data, (Params)), tokens[0], amounts[0]);
+        _transfer(tokens[0], msg.sender, amounts[0] + fees[0]);
+    }
+
+    function _liquidateAndSwap(Params memory p, address asset, uint256 amount) private {
         _approve(asset, p.pool, amount);
         IAavePool(p.pool).liquidationCall(p.collateral, asset, p.user, amount, false);
         _approve(asset, p.pool, 0);
@@ -87,11 +116,6 @@ contract FlashLiquidator {
             _swap(p, seized);
             _approve(p.collateral, p.router, 0);
         }
-
-        // The pool pulls amount + premium after this returns; if the swap did not
-        // produce enough, that pull reverts the whole transaction.
-        _approve(asset, msg.sender, amount + premium);
-        return true;
     }
 
     /// @notice Recover any token left on the contract.

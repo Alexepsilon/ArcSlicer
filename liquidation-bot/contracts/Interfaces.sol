@@ -154,3 +154,8 @@ interface IV3Router02 {
 
     function exactInput(ExactInputParams calldata params) external payable returns (uint256 amountOut);
 }
+
+interface IBalancerVault {
+    function flashLoan(address recipient, address[] calldata tokens, uint256[] calldata amounts, bytes calldata userData)
+        external;
+}

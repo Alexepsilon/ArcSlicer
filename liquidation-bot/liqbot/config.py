@@ -54,6 +54,7 @@ class Config:
     log_seconds: float = 2.0  # how often to fetch new pool events
     watch_hf: float = 1.25  # borrowers under this health factor are tracked locally, price by price
     local_margin: float = 0.01  # confirm on-chain when the local health estimate is below 1 + this
+    balancer_vault: str = ""  # Balancer V2 vault: 0% fee flash loans when it holds enough of the debt asset
     prearm: bool = True  # read prices stored on-chain before they go live and prepare liquidations
     lookahead_seconds: int = 40  # how far ahead to look (Chainlink DualAggregator delay on Arbitrum: 31 s)
     future_seconds: float = 1.0  # how often to look

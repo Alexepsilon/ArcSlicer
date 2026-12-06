@@ -276,3 +276,21 @@ contract MockMulticall3 {
         }
     }
 }
+
+interface IBalancerRecipient {
+    function receiveFlashLoan(address[] calldata tokens, uint256[] calldata amounts, uint256[] calldata fees, bytes calldata data)
+        external;
+}
+
+/// Balancer-style vault: lends what it holds at 0% fee and checks it got everything back.
+contract MockBalancerVault {
+    function flashLoan(address recipient, address[] calldata tokens, uint256[] calldata amounts, bytes calldata data)
+        external
+    {
+        uint256 before = MockERC20(tokens[0]).balanceOf(address(this));
+        MockERC20(tokens[0]).transfer(recipient, amounts[0]);
+        uint256[] memory fees = new uint256[](1);
+        IBalancerRecipient(recipient).receiveFlashLoan(tokens, amounts, fees, data);
+        require(MockERC20(tokens[0]).balanceOf(address(this)) >= before, "BAL#515");
+    }
+}

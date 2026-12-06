@@ -17,6 +17,8 @@ hubs = [
 
 [protocol]
 addresses_provider = "0xa97684ead0e402dC232d5A977953DF7ECBaB3CDb"
+# Flash loans from Balancer cost 0% (Aave charges 0.05%); used whenever the vault holds enough.
+balancer_vault = "0xBA12222222228d8Ba445958a75a0704d566BF2C8"
 start_block = 7700000             # first run scans the pool's whole history for borrowers (~15 min)
 
 [bot]

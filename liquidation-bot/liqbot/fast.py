@@ -73,6 +73,7 @@ class FastEngine(Engine):
         self.armed: dict[str, dict] = {}  # user -> prepared liquidation waiting for a price unlock
         self.armed_stats = {"armed": 0, "fired": 0, "taken_first": 0}
         self.last_future = 0.0
+        self.vault_balance: dict[str, tuple[int, float]] = {}
         self.future_tried: set[tuple[str, int]] = set()  # (user, unlock) already checked
         self.bg_chain = chain
         self._gas_price = (0, 0.0)
@@ -376,7 +377,8 @@ class FastEngine(Engine):
         def run(jobs):
             futures = []
             for cand, route in jobs:
-                params = (pool, pool, cand.collateral, cand.debt, user, cand.debt_to_cover,
+                lender = self.flash_lender(cand.debt, cand.debt_to_cover)
+                params = (lender, pool, cand.collateral, cand.debt, user, cand.debt_to_cover,
                           route.kind, route.router, route.path, 0)
                 futures.append((cand, route, params, self.workers.submit(simulate, params)))
             found = []
@@ -403,6 +405,20 @@ class FastEngine(Engine):
         gas_base = self.gas_units * gas_price * prices[chain.native] / 10**18 / chain.base_unit
         return Opportunity(user, self.head, cand, route, params, profit, value / chain.base_unit,
                            self.gas_units, gas_price, gas_base)
+
+    def flash_lender(self, asset: str, amount: int) -> str:
+        """The Balancer vault (0% fee) when it holds enough of the asset, else the Aave pool (0.05%)."""
+        vault = self.cfg.balancer_vault
+        if not vault:
+            return self.chain.pool.address
+        balance, at = self.vault_balance.get(asset, (0, 0.0))
+        if time.time() - at > 60:
+            try:
+                balance = self.chain.token_balance(asset, vault)
+            except Exception:
+                balance = 0
+            self.vault_balance[asset] = (balance, time.time())
+        return vault if balance >= amount else self.chain.pool.address
 
     # --- acting ------------------------------------------------------------
     def handle(self, under, t0: float) -> None:

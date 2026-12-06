@@ -39,6 +39,8 @@ def build_market(db_path: str) -> SimpleNamespace:
     usdc.functions.mint(protocol.address, 10**6 * 10**6).transact({"from": admin})  # flash-loan liquidity
     usdc.functions.mint(admin, 10**6 * 10**6).transact({"from": admin})  # for the "rival" liquidator
     usdc.functions.approve(protocol.address, 2**255).transact({"from": admin})
+    vault = deploy(w3, "MockBalancerVault")  # 0% fee flash loans
+    usdc.functions.mint(vault.address, 10**6 * 10**6).transact({"from": admin})
 
     # The liquidator must be owned by the bot key, so it is deployed from that account.
     art = artifact("FlashLiquidator")
@@ -72,7 +74,7 @@ def build_market(db_path: str) -> SimpleNamespace:
         ).transact({"from": admin})
 
     return SimpleNamespace(
-        w3=w3, admin=admin, bot=bot, weth=weth, usdc=usdc, protocol=protocol, router=router,
+        w3=w3, admin=admin, bot=bot, weth=weth, usdc=usdc, protocol=protocol, router=router, vault=vault,
         liquidator=liquidator, make=make, open_position=open_position, set_eth_price=set_eth_price,
         rival_liquidates=rival_liquidates, mine=w3.provider.ethereum_tester.mine_blocks,
     )

@@ -376,6 +376,10 @@ class Chain:
             return None
         return self.w3.codec.decode(["uint256"], out)[0]
 
+    def token_balance(self, token: str, holder: str) -> int:
+        data = Web3.keccak(text="balanceOf(address)")[:4] + bytes(12) + bytes.fromhex(holder[2:])
+        return int.from_bytes(self.w3.eth.call({"to": token, "data": Web3.to_hex(data)}), "big")
+
     def simulate(self, params: tuple, block="latest") -> int | None:
         """Profit in debt-asset units if the liquidation would succeed, else None."""
         try:

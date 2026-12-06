@@ -207,3 +207,27 @@ def test_armed_position_taken_first_is_not_booked(market):
     eng.armed[user]["fire_at"] = 0
     eng.run_once()
     assert store.rows("SELECT * FROM trades") == [] and eng.armed_stats["taken_first"] == 1
+
+
+def test_zero_fee_balancer_flash_loan_is_used_when_the_vault_has_liquidity(market):
+    results = {}
+    for name, vault in (("aave", ""), ("balancer", market.vault.address)):
+        snap = market.w3.provider.ethereum_tester.take_snapshot()
+        eng, store = engine(market, balancer_vault=vault)
+        store.db.execute("DELETE FROM trades")  # both runs share the test database
+        eng.paper_done = set()
+        user = market.w3.eth.accounts[5]
+        market.open_position(user)
+        eng.run_once()
+        market.set_eth_price(1800)
+        eng.run_once()
+        results[name] = store.rows("SELECT profit_base FROM trades")[0]["profit_base"]
+        market.w3.provider.ethereum_tester.revert_to_snapshot(snap)
+    # Aave charges 0.05% on the 750 USDC borrowed: 0.375 USDC more profit without it
+    assert results["balancer"] - results["aave"] == pytest.approx(0.375, abs=1e-6)
+
+
+def test_aave_is_used_when_the_vault_is_short(market):
+    eng, _ = engine(market, balancer_vault=market.vault.address)
+    assert eng.flash_lender(market.usdc.address, 10**30) == eng.chain.pool.address
+    assert eng.flash_lender(market.usdc.address, 10**6) == market.vault.address
