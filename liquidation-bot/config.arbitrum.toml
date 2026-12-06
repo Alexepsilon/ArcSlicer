@@ -1,0 +1,48 @@
+# Aave v3 on Arbitrum: ready to run in paper mode. Copy to config.toml to make it the default.
+# Nothing secret belongs here: the private key (live mode only) comes from LIQBOT_PRIVATE_KEY.
+
+[chain]
+chain_id = 42161
+# Free public endpoints, tried in order with automatic failover. A free key from a provider
+# (Alchemy, QuickNode, dRPC, ...) as rpc_url is faster and avoids rate limits.
+rpc_url = "https://arb1.arbitrum.io/rpc"
+rpc_urls = ["https://arbitrum.gateway.tenderly.co", "https://arbitrum.drpc.org"]
+# Live transactions go straight to Arbitrum's sequencer, which orders them first come, first served.
+send_url = "https://arb1-sequencer.arbitrum.io/rpc"
+wrapped_native = "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1"   # WETH
+hubs = [
+  "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",                 # USDC
+  "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",                 # USDT0
+]
+
+[protocol]
+addresses_provider = "0xa97684ead0e402dC232d5A977953DF7ECBaB3CDb"
+start_block = 7700000             # first run scans the pool's whole history for borrowers (~15 min)
+
+[bot]
+mode = "paper"                    # switch to "live" only after paper mode has shown real wins
+owner = "0x000000000000000000000000000000000000bEEF"   # any address; used for paper simulations
+liquidator = ""                   # set after `python -m liqbot -c config.arbitrum.toml deploy`
+db_path = "arbitrum.db"
+engine = "fast"
+poll_seconds = 0.5
+log_seconds = 2
+log_chunk = 100000
+multicall_batch = 100
+watch_hf = 1.25
+hot_hf = 1.05
+min_profit = 1.0
+gas_safety = 1.5
+paper_start_balance = 550.0
+# Phone alerts: install the ntfy app, subscribe to a long random topic name, and put it here.
+notify_url = ""
+
+[[dex]]   # Uniswap v3 SwapRouter02
+kind = "v3_02"
+router = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
+fees = [100, 500, 3000]
+
+[[dex]]   # PancakeSwap v3 SwapRouter
+kind = "v3"
+router = "0x1b81D678ffb9C0263b24A97847620C99d213eB14"
+fees = [100, 500, 2500]

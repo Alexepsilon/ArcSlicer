@@ -116,6 +116,25 @@ contract MockProtocol {
         return _reserves;
     }
 
+    function _id(address asset) internal view returns (uint256) {
+        for (uint256 i = 0; i < _reserves.length; i++) {
+            if (_reserves[i] == asset) return i;
+        }
+        revert("UNKNOWN_RESERVE");
+    }
+
+    /// Aave v3 layout: the reserve id is the 8th word.
+    function getReserveData(address asset) external view returns (uint256[15] memory out) {
+        out[7] = _id(asset);
+    }
+
+    /// Aave v3 bitmap: bit 2*id = borrowing, bit 2*id+1 = used as collateral.
+    function getUserConfiguration(address user) external view returns (uint256 bits) {
+        Position memory p = positions[user];
+        if (p.debt != address(0) && p.debtAmount > 0) bits |= 1 << (2 * _id(p.debt));
+        if (p.collateral != address(0) && p.collateralAmount > 0) bits |= 1 << (2 * _id(p.collateral) + 1);
+    }
+
     function getAssetsPrices(address[] calldata assets) external view returns (uint256[] memory out) {
         out = new uint256[](assets.length);
         for (uint256 i = 0; i < assets.length; i++) out[i] = getAssetPrice[assets[i]];
@@ -240,6 +259,10 @@ contract MockRouter {
 }
 
 contract MockMulticall3 {
+    function getBlockNumber() external view returns (uint256) {
+        return block.number;
+    }
+
     function aggregate3(IMulticall3.Call3[] calldata calls)
         external
         payable

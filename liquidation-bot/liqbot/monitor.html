@@ -140,10 +140,17 @@ function tiles(s) {
     add("Head start", r.lead == null ? "–" : r.lead.toFixed(1) + " blocks",
       s.mode === "paper" ? r.taken + " of " + r.n + " later taken by a rival" : "position sat open before a rival took it");
   }
-  add("Borrowers watched", String(st.borrowers ?? "–"), (st.hot ?? 0) + " near liquidation");
+  if (st.engine === "fast") {
+    add("Reaction", st.reaction_ms == null ? "–" : st.reaction_ms + " ms",
+      "tick " + (st.tick_ms ?? "–") + " ms via " + (st.rpc || "–"));
+    add("Borrowers", String(st.borrowers ?? "–"), (st.watched ?? 0) + " watched closely, " + (st.hot ?? 0) + " near liquidation");
+    if (s.mode === "live") add("Pending txs", String(st.pending ?? 0), "waiting for receipts");
+  } else {
+    add("Borrowers watched", String(st.borrowers ?? "–"), (st.hot ?? 0) + " near liquidation");
+  }
   add("Lowest health", st.lowest_hf == null ? "–" : st.lowest_hf.toFixed(3), (st.liquidatable ?? 0) + " liquidatable now");
   $("subtitle").textContent = st.ts
-    ? "chain " + st.chain_id + " · block " + st.block + " · bot mode: " + st.mode + " · amounts in the pool's base currency (USD)"
+    ? (st.phase ? st.phase + " · " : "") + "chain " + st.chain_id + " · block " + st.block + " · bot mode: " + st.mode + " · amounts in the pool's base currency (USD)"
     : "waiting for the bot to write its first status";
 }
 

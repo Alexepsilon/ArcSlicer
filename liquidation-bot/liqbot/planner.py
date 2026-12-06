@@ -14,6 +14,8 @@ class Reserve:
     symbol: str
     decimals: int
     bonus_bps: int  # e.g. 10500 = liquidator receives 5% extra collateral
+    lt_bps: int = 0  # liquidation threshold, e.g. 8250 = 82.5%
+    id: int = -1  # the pool's reserve index (bit position in user configuration maps)
 
 
 @dataclass(frozen=True)

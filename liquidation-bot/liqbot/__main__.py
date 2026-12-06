@@ -31,7 +31,12 @@ def main() -> None:
         print(f"monitor on http://{args.host}:{args.port}  (database: {cfg.db_path})")
         server.serve_forever()
     elif args.cmd == "run":
-        Engine(cfg, Chain(cfg), Store(cfg.db_path)).run_forever()
+        if cfg.engine == "fast":
+            from .fast import FastEngine
+
+            FastEngine(cfg, Chain(cfg), Store(cfg.db_path)).run_forever()
+        else:
+            Engine(cfg, Chain(cfg), Store(cfg.db_path)).run_forever()
     elif args.cmd == "backtest":
         chain = Chain(cfg, force_virtual=True)
         to_block = args.to_block or chain.w3.eth.block_number

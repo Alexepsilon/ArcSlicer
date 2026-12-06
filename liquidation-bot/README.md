@@ -14,17 +14,45 @@ be profitable the transaction reverts.
 
 ## Status: read this first
 
-- Everything is tested end to end against a **fake market on an in-memory chain** (19 tests).
-- It has **not been run against a real chain yet**. Expect to fix small things on first contact
-  (RPC limits, a fork that renamed something).
+- Everything is tested end to end against a **fake market on an in-memory chain** (36 tests),
+  and the paper mode has run against **live Aave v3 on Arbitrum**. Live sending is tested on
+  the fake chain only.
 - The contract is unaudited. Keep no funds on it; the bot wallet should hold gas money only.
 - Liquidations are rare and contested. Run paper mode for a few weeks before going live.
+
+## Run it 24/7 on Arbitrum (paper mode, no money)
+
+`config.arbitrum.toml` is ready: Aave v3 on Arbitrum, free public RPCs with failover, Uniswap
+and PancakeSwap exits, the fast event-driven engine. Paper mode needs no wallet and no key.
+The first start discovers every past borrower (about 15 minutes, resumable), then it reacts to
+every block.
+
+It has to run on a machine that stays on: a PC that never sleeps, a Raspberry Pi, or a ~5 EUR/month
+VPS. (A Claude Code cloud session cannot: its container is shut down when idle.)
+
+**Windows:** install Python 3.11+ from python.org, then double-click in `scripts\windows\`:
+`setup.bat` once, then `install_autostart.bat` (starts at every login) or `run_bot.bat` +
+`run_monitor.bat` now. Both restart themselves if anything crashes. Set Windows to never sleep.
+
+**Linux / Raspberry Pi / VPS:** `scripts/linux/install.sh` installs both as systemd services that
+start at boot and restart on failure. Logs: `journalctl --user -u liqbot -f`.
+
+**Watch it from your phone:** run `tailscale serve --bg 8787` on that machine and open
+`https://<machine>.<tailnet>.ts.net` from any device on your tailnet. Never use `tailscale funnel`.
+
+**Get alerts:** install the free ntfy app, subscribe to a long random topic name (anyone who
+guesses it can read it), and set `notify_url = "https://ntfy.sh/<that-topic>"` in the config.
+You get a push when it starts, when it would liquidate (paper) or did (live), and if it stalls.
+
+**Speed:** with free RPCs it reacts in roughly 1-2 s plus RPC latency. A free API key from a node
+provider as `rpc_url` (and the public ones as `rpc_urls` fallbacks) makes it faster and steadier.
+The Arbitrum test showed the wins went to whoever acted within ~6 s.
 
 ## Try it in two minutes (no RPC, no money)
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest                 # 19 tests
+.venv/bin/python -m pytest                 # 36 tests
 .venv/bin/python scripts/demo.py           # simulated price crash: paper trading + backtest
 .venv/bin/python -m liqbot -c demo.toml monitor     # then open http://127.0.0.1:8787
 ```
@@ -93,9 +121,9 @@ inside your tailnet. Do **not** use `tailscale funnel`, which would make it publ
   hopeless against professional bots on busy ones.
 - **Rollup data fees** (the L1 part of gas on Optimism-style chains) are not in the gas
   estimate; `gas_safety` is the cushion.
-- **Borrower discovery** comes from `Borrow` events since `start_block`. Borrowers who are not
-  near liquidation are re-checked every `full_rescan_every` ticks, so a sudden crash can be
-  noticed up to that long after it happens.
+- **Borrower discovery** comes from `Borrow` events since `start_block`. The fast engine keeps
+  every borrower within `watch_hf` of liquidation in memory and recomputes their health on every
+  price change; everyone else is re-checked on-chain every `full_rescan_seconds`.
 - Profits are taxable income; keep the database as your record.
 
 ## Layout

@@ -3,10 +3,13 @@ replay history with exactly the same code the live bot uses."""
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 from eth_account import Account
 from web3 import Web3
+from web3.providers.rpc import HTTPProvider
 
 from .config import Config
 from .planner import Reserve, UserReserve
@@ -20,6 +23,74 @@ LIQUIDATION_TOPIC = Web3.to_hex(
 )
 
 
+# Every pool event that changes a borrower's position. user_topic = which topic holds the user.
+POSITION_EVENTS = {
+    BORROW_TOPIC: 2,
+    LIQUIDATION_TOPIC: 3,
+    Web3.to_hex(Web3.keccak(text="Repay(address,address,address,uint256,bool)")): 2,
+    Web3.to_hex(Web3.keccak(text="Supply(address,address,address,uint256,uint16)")): 2,
+    Web3.to_hex(Web3.keccak(text="Withdraw(address,address,address,uint256)")): 2,
+    Web3.to_hex(Web3.keccak(text="ReserveUsedAsCollateralEnabled(address,address)")): 2,
+    Web3.to_hex(Web3.keccak(text="ReserveUsedAsCollateralDisabled(address,address)")): 2,
+    Web3.to_hex(Web3.keccak(text="UserEModeSet(address,uint8)")): 1,
+}
+SEL_RESERVE_DATA = Web3.keccak(text="getReserveData(address)")[:4]
+SEL_USER_CONFIG = Web3.keccak(text="getUserConfiguration(address)")[:4]
+SEL_BLOCK_NUMBER = Web3.keccak(text="getBlockNumber()")[:4]
+RETRYABLE = ("limit", "too many", "429", "timeout", "timed out", "unavailable", "502", "503", "504",
+             "connection", "temporarily", "capacity", "unknown block", "header not found")
+
+
+class FailoverProvider(HTTPProvider):
+    """HTTP provider over several endpoints. Rate limits, timeouts and connection errors
+    move to the next endpoint; contract reverts are returned as they are."""
+
+    def __init__(self, urls: list[str], timeout: float = 15):
+        self.urls = [u for u in dict.fromkeys(urls) if u]
+        self.providers = [HTTPProvider(u, request_kwargs={"timeout": timeout}) for u in self.urls]
+        self.current = 0
+        self.cooldown = [0.0] * len(self.urls)
+        self.lock = threading.Lock()
+        super().__init__(self.urls[0], request_kwargs={"timeout": timeout})
+
+    def _retryable(self, text: str) -> bool:
+        text = text.lower()
+        return any(k in text for k in RETRYABLE)
+
+    def make_request(self, method, params):
+        last = None
+        for _ in range(2 * len(self.providers)):
+            with self.lock:
+                now = time.time()
+                order = sorted(range(len(self.providers)), key=lambda i: (self.cooldown[i] > now, i != self.current))
+                index = order[0]
+            try:
+                response = self.providers[index].make_request(method, params)
+            except Exception as exc:  # network trouble
+                last = exc
+                self._bench(index)
+                continue
+            error = response.get("error") if isinstance(response, dict) else None
+            if error and self._retryable(str(error)) and "revert" not in str(error).lower():
+                last = RuntimeError(str(error))
+                self._bench(index)
+                continue
+            with self.lock:
+                self.current = index
+            return response
+        raise last or RuntimeError("all RPC endpoints failed")
+
+    def _bench(self, index: int) -> None:
+        with self.lock:
+            self.cooldown[index] = time.time() + 30
+            if index == self.current and len(self.providers) > 1:
+                self.current = (index + 1) % len(self.providers)
+
+    @property
+    def endpoint(self) -> str:
+        return self.urls[self.current]
+
+
 def artifact(name: str) -> dict:
     return json.loads((ARTIFACTS / f"{name}.json").read_text())
 
@@ -31,7 +102,9 @@ def _topic_addr(topic) -> str:
 class Chain:
     def __init__(self, cfg: Config, w3: Web3 | None = None, force_virtual: bool = False):
         self.cfg = cfg
-        self.w3 = w3 or Web3(Web3.HTTPProvider(cfg.rpc_url, request_kwargs={"timeout": 20}))
+        self.w3 = w3 or Web3(FailoverProvider([cfg.rpc_url, *cfg.rpc_urls]))
+        # live transactions can go to a dedicated endpoint (the sequencer on rollups)
+        self.send_w3 = Web3(HTTPProvider(cfg.send_url, request_kwargs={"timeout": 10})) if cfg.send_url else self.w3
         self.chain_id = self.w3.eth.chain_id
         if cfg.chain_id and self.chain_id != cfg.chain_id:
             raise RuntimeError(f"RPC is chain {self.chain_id}, config expects {cfg.chain_id}")
@@ -74,11 +147,38 @@ class Chain:
         out: list[tuple[bool, bytes]] = []
         size = self.cfg.multicall_batch
         for i in range(0, len(calls), size):
-            batch = [(target, True, data) for target, data in calls[i : i + size]]
-            out += self.multicall3.functions.aggregate3(batch).call(block_identifier=block)
+            out += self._aggregate([(target, True, data) for target, data in calls[i : i + size]], block)
         return out
 
-    def logs(self, from_block: int, to_block: int, topics: list) -> list:
+    def _aggregate(self, batch, block):
+        """One aggregate3 call; split in half if the node refuses it (gas cap, response size)."""
+        try:
+            return self.multicall3.functions.aggregate3(batch).call(block_identifier=block)
+        except Exception:
+            if len(batch) <= 4:
+                raise
+            half = len(batch) // 2
+            return self._aggregate(batch[:half], block) + self._aggregate(batch[half:], block)
+
+    def logs(self, from_block: int, to_block: int, topics: list, progress=None) -> list:
+        """eth_getLogs over a range. Long ranges are split and fetched in parallel."""
+        span = to_block - from_block + 1
+        parts = 1 if span <= self.cfg.log_chunk * 4 else 4
+        if parts == 1:
+            return self._logs(from_block, to_block, topics)
+        from concurrent.futures import ThreadPoolExecutor
+
+        step = self.cfg.log_chunk * 20
+        ranges = [(b, min(b + step - 1, to_block)) for b in range(from_block, to_block + 1, step)]
+        out = []
+        with ThreadPoolExecutor(parts) as ex:
+            for i, chunk in enumerate(ex.map(lambda r: self._logs(r[0], r[1], topics), ranges)):
+                out += chunk
+                if progress and i % 50 == 0:
+                    progress(i, len(ranges), len(out))
+        return out
+
+    def _logs(self, from_block: int, to_block: int, topics: list) -> list:
         """eth_getLogs over a range, shrinking the chunk when the RPC complains."""
         out, start, chunk = [], from_block, self.cfg.log_chunk
         while start <= to_block:
@@ -95,6 +195,16 @@ class Chain:
             start = end + 1
         return out
 
+    def position_events(self, from_block: int, to_block: int) -> tuple[set[str], list]:
+        """Users whose position changed in the range, and the raw logs."""
+        logs = self.logs(from_block, to_block, list(POSITION_EVENTS))
+        users = set()
+        for log in logs:
+            index = POSITION_EVENTS.get(Web3.to_hex(log["topics"][0]))
+            if index is not None and len(log["topics"]) > index:
+                users.add(_topic_addr(log["topics"][index]))
+        return users, logs
+
     @staticmethod
     def decode_log(log) -> dict:
         """Returns {'type': 'borrow', 'user'} or {'type': 'liquidation', ...}."""
@@ -102,6 +212,8 @@ class Chain:
         if Web3.to_hex(topics[0]) == BORROW_TOPIC:
             return {"type": "borrow", "user": _topic_addr(topics[2])}
         data = bytes(log["data"])
+        if Web3.to_hex(topics[0]) != LIQUIDATION_TOPIC:
+            return {"type": "other", "user": None}
         return {
             "type": "liquidation",
             "collateral": _topic_addr(topics[1]),
@@ -121,17 +233,21 @@ class Chain:
         for a in assets:
             calls.append((self.data.address, self.data.encode_abi("getReserveConfigurationData", args=[a])))
             calls.append((a, erc20.encode_abi("symbol", args=[])))
+            calls.append((self.pool.address, SEL_RESERVE_DATA + bytes(12) + bytes.fromhex(a[2:])))
         res = self.multicall(calls)
         for i, a in enumerate(assets):
-            ok, cfg_data = res[2 * i]
+            ok, cfg_data = res[3 * i]
             if not ok:
                 continue
-            decimals, _, _, bonus = self.w3.codec.decode(["uint256"] * 4, cfg_data[:128])
+            decimals, _, lt, bonus = self.w3.codec.decode(["uint256"] * 4, cfg_data[:128])
             try:
-                symbol = self.w3.codec.decode(["string"], res[2 * i + 1][1])[0]
+                symbol = self.w3.codec.decode(["string"], res[3 * i + 1][1])[0]
             except Exception:
                 symbol = a[:8]  # non-standard token (bytes32 symbol or none)
-            self.reserves[a] = Reserve(a, symbol, decimals, bonus)
+            ok, rd = res[3 * i + 2]
+            # the reserve id is the 8th word of getReserveData's result on Aave v3
+            reserve_id = int.from_bytes(rd[7 * 32 : 8 * 32], "big") if ok and len(rd) >= 8 * 32 else -1
+            self.reserves[a] = Reserve(a, symbol, decimals, bonus, lt, reserve_id)
 
     def prices(self, block="latest") -> dict[str, int]:
         assets = list(self.reserves)
@@ -148,6 +264,48 @@ class Chain:
             if ok:
                 coll, debt, _, _, _, hf = self.w3.codec.decode(["uint256"] * 6, data)
                 out[user] = (coll, debt, hf)
+        return out
+
+    def tick(self) -> tuple[int, dict[str, int]]:
+        """Head block and every oracle price, in a single call."""
+        assets = list(self.reserves)
+        if self.native not in self.reserves:
+            assets.append(self.native)
+        calls = [(self.multicall3.address, SEL_BLOCK_NUMBER),
+                 (self.oracle.address, self.oracle.encode_abi("getAssetsPrices", args=[assets]))]
+        (ok1, b), (ok2, p) = self._aggregate([(t, False, d) for t, d in calls], "latest")
+        block = int.from_bytes(b, "big")
+        prices = self.w3.codec.decode(["uint256[]"], p)[0]
+        return block, dict(zip(assets, prices))
+
+    def user_assets(self, users: list[str]) -> dict[str, list[str]]:
+        """The reserves each user supplies as collateral or borrows, from their configuration bitmap."""
+        by_id = {r.id: a for a, r in self.reserves.items() if r.id >= 0}
+        if len(by_id) != len(self.reserves):  # ids unknown: fall back to every reserve
+            return {u: list(self.reserves) for u in users}
+        calls = [(self.pool.address, SEL_USER_CONFIG + bytes(12) + bytes.fromhex(u[2:])) for u in users]
+        out = {}
+        for user, (ok, data) in zip(users, self.multicall(calls)):
+            if not ok:
+                out[user] = list(self.reserves)
+                continue
+            bits = int.from_bytes(data[:32], "big")
+            out[user] = [a for i, a in by_id.items() if (bits >> (2 * i)) & 3]
+        return out
+
+    def positions_many(self, wanted: dict[str, list[str]], block="latest") -> dict[str, list[UserReserve]]:
+        """Balances for many users at once: {user: [assets]} -> {user: [UserReserve]}."""
+        pairs = [(u, a) for u, assets in wanted.items() for a in assets]
+        calls = [(self.data.address, self.data.encode_abi("getUserReserveData", args=[a, u])) for u, a in pairs]
+        types = ["uint256"] * 7 + ["uint40", "bool"]
+        out: dict[str, list[UserReserve]] = {u: [] for u in wanted}
+        for (user, asset), (ok, data) in zip(pairs, self.multicall(calls, block)):
+            if not ok:
+                continue
+            row = self.w3.codec.decode(types, data)
+            atoken, stable, variable, as_collateral = row[0], row[1], row[2], row[8]
+            if atoken or stable or variable:
+                out[user].append(UserReserve(asset, atoken if as_collateral else 0, stable + variable))
         return out
 
     def positions(self, user: str, block="latest") -> list[UserReserve]:
@@ -189,6 +347,14 @@ class Chain:
             return self.w3.eth.estimate_gas(call, block, self.override)
         except Exception:
             return self.cfg.gas_fallback
+
+    def send_fast(self, params: tuple, gas: int, gas_price: int, nonce: int) -> str:
+        """Sign and broadcast without waiting. Returns the transaction hash."""
+        tx = self.liquidator.functions.liquidate(params).build_transaction(
+            {"from": self.owner, "nonce": nonce, "gas": gas, "gasPrice": gas_price, "chainId": self.chain_id}
+        )
+        signed = self.account.sign_transaction(tx)
+        return Web3.to_hex(self.send_w3.eth.send_raw_transaction(signed.raw_transaction))
 
     def send(self, params: tuple, gas: int, gas_price: int):
         """Sign and broadcast a live liquidation. Returns the receipt."""

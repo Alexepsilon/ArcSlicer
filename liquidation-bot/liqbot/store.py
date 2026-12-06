@@ -76,6 +76,11 @@ class Store:
         self.db.commit()
         return cur.lastrowid
 
+    def update_trade(self, trade_id: int, **fields) -> None:
+        sets = ",".join(f"{k}=?" for k in fields)
+        self.db.execute(f"UPDATE trades SET {sets} WHERE id=?", [*fields.values(), trade_id])
+        self.db.commit()
+
     def add_market_liq(self, **row) -> None:
         cols = ",".join(row)
         self.db.execute(

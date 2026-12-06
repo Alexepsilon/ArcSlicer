@@ -29,6 +29,8 @@ class Config:
     addresses_provider: str
     chain_id: int = 0  # 0 = do not check
     multicall3: str = MULTICALL3
+    rpc_urls: list[str] = field(default_factory=list)  # fallback endpoints, used when rpc_url fails
+    send_url: str = ""  # where live transactions are sent (e.g. the chain's sequencer); default rpc_url
     start_block: int = 0
     hubs: list[str] = field(default_factory=list)  # extra intermediate swap tokens
     dexes: list[Dex] = field(default_factory=list)
@@ -47,8 +49,21 @@ class Config:
     log_chunk: int = 2000
     multicall_batch: int = 150
     paper_start_balance: float = 550.0  # about EUR 500, in base currency
+    # --- fast engine (python -m liqbot run) ---
+    engine: str = "fast"  # "fast" (event-driven, local health) or "simple" (the original polling loop)
+    log_seconds: float = 2.0  # how often to fetch new pool events
+    watch_hf: float = 1.25  # borrowers under this health factor are tracked locally, price by price
+    local_margin: float = 0.01  # confirm on-chain when the local health estimate is below 1 + this
+    full_rescan_seconds: float = 600  # re-check every borrower this often
+    hot_check_seconds: float = 5  # re-check borrowers under hot_hf on-chain this often regardless
+    route_width: int = 3  # routes simulated in parallel per candidate before trying the rest
+    workers: int = 6  # parallel simulations
+    gas_limit: int = 2_000_000  # gas limit for live transactions
+    notify_url: str = ""  # optional ntfy.sh topic URL for phone alerts, e.g. https://ntfy.sh/your-secret-topic
 
     def __post_init__(self):
+        if self.engine not in ("fast", "simple"):
+            raise ValueError("engine must be 'fast' or 'simple'")
         if self.mode not in ("paper", "live"):
             raise ValueError("mode must be 'paper' or 'live'")
         if self.mode == "live" and not self.liquidator:
