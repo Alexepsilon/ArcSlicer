@@ -89,6 +89,14 @@
   </div>
 
   <div class="card section">
+    <h2>Compound v3</h2>
+    <div class="sub" id="comp-sum"></div>
+    <div class="scroll" id="comp"></div>
+    <h2 style="margin-top:14px">Riskiest Compound borrowers (debt over 5 USD)</h2>
+    <div class="scroll" id="comp-risky"></div>
+  </div>
+
+  <div class="card section">
     <h2>Arbitrage scanner (paper)</h2>
     <div class="sub" id="arb-sum"></div>
     <div class="scroll" id="arb"></div>
@@ -233,6 +241,30 @@ function render(s) {
     { name: "Liquidator", get: r => short(r.liquidator), mono: true },
   ], s.market_liqs, "None seen since the bot started scanning.");
   if (s.market.n) $("market").prepend(el("div", s.market.n + " liquidations by " + s.market.who + " different liquidators", "sub"));
+  const c = s.comp_status || {};
+  $("comp-sum").textContent = c.ts
+    ? (s.now - c.ts < 60 ? c.phase : "not responding") + " · " + (c.accounts ?? 0) + " accounts · tick "
+      + (c.tick_ms ?? "–") + " ms · offers checked " + (c.evaluated ?? 0) + " · paper purchases " + (c.booked ?? 0)
+      + " · purchases by others " + (c.rival_buys ?? 0) + " · prices pending " + (c.pending_prices ?? 0)
+      + " · pre-armed " + (c.armed ?? 0) + (c.best_usd != null ? " · best skipped offer " + money(c.best_usd, true) + " (" + c.best_what + ")" : "")
+    : "Not running. Start it with: python -m liqbot -c config.arbitrum.toml compound";
+  table($("comp"), [
+    { name: "Market", get: r => r.name },
+    { name: "Borrowers", get: r => String(r.borrowers), num: true },
+    { name: "Debt", get: r => money(r.debt_usd), num: true },
+    { name: "Watched", get: r => String(r.watched), num: true },
+    { name: "Underwater", get: r => String(r.liquidatable), num: true },
+    { name: "Lowest health", get: r => r.lowest == null ? "–" : r.lowest.toFixed(3), num: true },
+    { name: "Selling collateral", get: r => r.selling ? "yes" : "no (reserves at target)" },
+    { name: "For sale", get: r => money(r.for_sale_usd), num: true },
+  ], c.markets || [], "Waiting for the first scan.");
+  table($("comp-risky"), [
+    { name: "Market", get: r => ((c.markets || []).find(m => m.address === r.comet) || {}).name || short(r.comet) },
+    { name: "Borrower", get: r => short(r.address), mono: true },
+    { name: "Health", get: r => r.health.toFixed(3), num: true },
+    { name: "Collateral", get: r => money(r.coll_usd), num: true },
+    { name: "Debt", get: r => money(r.debt_usd), num: true },
+  ], s.comp_risky || [], "No borrowers checked yet.");
   const a = s.arb_status || {};
   $("arb-sum").textContent = a.ts
     ? (s.now - a.ts < 60 ? "running" : "not responding") + " · " + (a.pools ?? 0) + " pools · " + (a.scans ?? 0)

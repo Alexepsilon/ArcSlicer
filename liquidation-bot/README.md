@@ -14,7 +14,7 @@ be profitable the transaction reverts.
 
 ## Status: read this first
 
-- Everything is tested end to end against a **fake market on an in-memory chain** (36 tests),
+- Everything is tested end to end against a **fake market on an in-memory chain** (49 tests),
   and the paper mode has run against **live Aave v3 on Arbitrum**. Live sending is tested on
   the fake chain only.
 - The contract is unaudited. Keep no funds on it; the bot wallet should hold gas money only.
@@ -34,7 +34,7 @@ VPS. (A Claude Code cloud session cannot: its container is shut down when idle.)
 `setup.bat` once, then `install_autostart.bat` (starts at every login) or `run_bot.bat` +
 `run_monitor.bat` now. Both restart themselves if anything crashes. Set Windows to never sleep.
 
-**Linux / Raspberry Pi / VPS:** `scripts/linux/install.sh` installs both as systemd services that
+**Linux / Raspberry Pi / VPS:** `scripts/linux/install.sh` installs them as systemd services that
 start at boot and restart on failure. Logs: `journalctl --user -u liqbot -f`.
 
 **Watch it from your phone:** run `tailscale serve --bg 8787` on that machine and open
@@ -105,13 +105,32 @@ tailscale serve --bg 8787                     # reachable at https://<machine>.<
 The monitor is read-only and only reads the bot's database file. `tailscale serve` keeps it
 inside your tailnet. Do **not** use `tailscale funnel`, which would make it public.
 
+## Compound v3 (second market)
+
+`python -m liqbot -c config.arbitrum.toml compound` runs next to the Aave bot, in the same
+database and monitor. It watches the 4 big Compound v3 markets on Arbitrum (USDC, USDT0, WETH,
+bridged USDC). Compound pays liquidators differently: anyone can `absorb` an underwater account
+(no reward), then the protocol sells the seized collateral at a 2-6% discount through
+`buyCollateral` while its reserves are under target. The engine:
+
+- absorbs underwater accounts and buys their collateral in the same transaction;
+- buys collateral the protocol still holds (about 90k USD of the 200k USD/month discount on
+  Arbitrum was taken this way, in pieces, often hundreds of blocks after the absorb), trying
+  several sizes, because DEX slippage, not speed, decides the profit there;
+- flash-borrows the base asset (Balancer at 0% when it holds enough, else Aave at 0.05%) and
+  sells the collateral on Uniswap/PancakeSwap, all in one transaction that reverts if unprofitable;
+- notes every purchase by someone else, so paper trades show whether you would have been first.
+
+The same deployed contract does both Aave and Compound (`buyCollateral`). The Windows and Linux
+24/7 scripts start it automatically. First start: about 10 minutes to find past borrowers.
+
 ## Going live
 
 1. Create a **new wallet** used for nothing else and fund it with a little gas money.
 2. `export LIQBOT_PRIVATE_KEY=0x...` (never put the key in a file in this repo).
 3. `.venv/bin/python -m liqbot deploy`, then put the printed address in `config.toml` as
    `liquidator`, and set `mode = "live"`.
-4. `.venv/bin/python -m liqbot run`
+4. `.venv/bin/python -m liqbot run` (and `... compound` for Compound v3: same key, same contract)
 
 ## Risks and limits
 
@@ -131,7 +150,9 @@ inside your tailnet. Do **not** use `tailscale funnel`, which would make it publ
 | Path | What |
 |---|---|
 | `contracts/FlashLiquidator.sol` | the on-chain part: flash loan, liquidate, swap, profit check |
-| `liqbot/engine.py` | the loop: discover, watch health, evaluate, act |
+| `liqbot/engine.py`, `liqbot/fast.py` | the Aave loop: discover, watch health, evaluate, act |
+| `liqbot/compound.py` | the Compound v3 engine (absorb + buy collateral) |
+| `liqbot/arb.py` | the paper arbitrage scanner |
 | `liqbot/planner.py` | pure logic choosing what to liquidate and how much |
 | `liqbot/chain.py` | every RPC call |
 | `liqbot/backtest.py`, `liqbot/monitor.py` | backtester and dashboard |

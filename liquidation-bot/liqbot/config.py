@@ -64,6 +64,11 @@ class Config:
     arb_min_profit: float = 0.25  # USD after fees and gas
     arb_l1_fee_usd: float = 0.02  # rollup data fee cushion per transaction
     arb_poll_seconds: float = 0.5
+    # Compound v3 engine (python -m liqbot compound): [compound] table in the config file
+    comp_comets: list = field(default_factory=list)  # Comet market addresses
+    comp_start_block: int = 0  # where borrower discovery starts (the oldest market's deployment)
+    comp_min_profit: float = 1.0  # USD after gas
+    comp_gas_units: int = 900_000  # first guess; learned from receipts in live mode
     prearm: bool = True  # read prices stored on-chain before they go live and prepare liquidations
     lookahead_seconds: int = 40  # how far ahead to look (Chainlink DualAggregator delay on Arbitrum: 31 s)
     future_seconds: float = 1.0  # how often to look
@@ -97,4 +102,5 @@ def load(path: str) -> Config:
     arb = raw.get("arb", {})
     flat.update({f"arb_{k}": v for k, v in arb.items() if k != "dex"})
     flat["arb_dexes"] = arb.get("dex", [])
+    flat.update({f"comp_{k}": v for k, v in raw.get("compound", {}).items()})
     return Config(**flat)

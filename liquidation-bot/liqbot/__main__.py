@@ -21,6 +21,7 @@ def main() -> None:
     mon.add_argument("--host", default="127.0.0.1")
     mon.add_argument("--port", type=int, default=8787)
     sub.add_parser("arb", help="paper arbitrage scanner: measures how long DEX price loops stay open")
+    sub.add_parser("compound", help="Compound v3 engine: absorb and buy discounted collateral (paper or live)")
     sub.add_parser("deploy", help="deploy the FlashLiquidator contract (needs LIQBOT_PRIVATE_KEY)")
     args = ap.parse_args()
     cfg = config.load(args.config)
@@ -42,6 +43,12 @@ def main() -> None:
         from .arb import ArbScanner
 
         ArbScanner(cfg, Chain(cfg), Store(cfg.db_path)).run_forever()
+    elif args.cmd == "compound":
+        from .compound import CompoundEngine
+
+        if not cfg.comp_comets:
+            raise SystemExit("add a [compound] section with comets = [...] to the config")
+        CompoundEngine(cfg, Chain(cfg), Store(cfg.db_path)).run_forever()
     elif args.cmd == "backtest":
         chain = Chain(cfg, force_virtual=True)
         to_block = args.to_block or chain.w3.eth.block_number

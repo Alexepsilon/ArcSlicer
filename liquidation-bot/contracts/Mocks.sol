@@ -294,3 +294,119 @@ contract MockBalancerVault {
         require(MockERC20(tokens[0]).balanceOf(address(this)) >= before, "BAL#515");
     }
 }
+
+/// A tiny Compound v3 market. Prices come from the MockProtocol oracle; each asset's price feed is
+/// the asset's own address. Same formulas as Comet for health, absorb and the collateral discount.
+contract MockComet {
+    event Withdraw(address indexed src, address indexed to, uint256 amount);
+    event AbsorbDebt(address indexed absorber, address indexed borrower, uint256 basePaidOut, uint256 usdValue);
+    event BuyCollateral(address indexed buyer, address indexed asset, uint256 baseAmount, uint256 collateralAmount);
+
+    MockProtocol public oracle;
+    address public baseToken;
+    uint256 public baseScale;
+    uint256 public storeFrontPriceFactor = 0.6e18;
+    uint256 public targetReserves;
+    int256 public reserves;
+    IComet.AssetInfo[] internal assets;
+    mapping(address => uint256) public borrowBalanceOf;
+    mapping(address => mapping(address => uint256)) internal collateral;
+    mapping(address => uint256) public getCollateralReserves;
+    address[] internal accounts;
+
+    constructor(MockProtocol o, address base, uint256 target) {
+        oracle = o;
+        baseToken = base;
+        baseScale = 10 ** MockERC20(base).decimals();
+        targetReserves = target;
+    }
+
+    function baseTokenPriceFeed() external view returns (address) {
+        return baseToken;
+    }
+
+    function addAsset(address asset, uint64 liquidateCF, uint64 liquidationFactor) external {
+        uint64 scale = uint64(10 ** MockERC20(asset).decimals());
+        assets.push(IComet.AssetInfo(uint8(assets.length), asset, asset, scale, liquidateCF, liquidateCF, liquidationFactor, 0));
+    }
+
+    function setReserves(int256 r) external {
+        reserves = r;
+    }
+
+    function numAssets() external view returns (uint8) {
+        return uint8(assets.length);
+    }
+
+    function getAssetInfo(uint8 i) external view returns (IComet.AssetInfo memory) {
+        return assets[i];
+    }
+
+    function getPrice(address feed) public view returns (uint256) {
+        return oracle.getAssetPrice(feed);
+    }
+
+    function getReserves() external view returns (int256) {
+        return reserves;
+    }
+
+    /// Opens a position: the collateral tokens are minted to the market, the debt is "borrowed".
+    function setPosition(address account, address asset, uint256 amount, uint256 debt) external {
+        collateral[account][asset] = amount;
+        MockERC20(asset).mint(address(this), amount);
+        borrowBalanceOf[account] = debt;
+        emit Withdraw(account, account, debt);
+    }
+
+    function userCollateral(address account, address asset) external view returns (uint128, uint128) {
+        return (uint128(collateral[account][asset]), 0);
+    }
+
+    function isLiquidatable(address account) public view returns (bool) {
+        uint256 debt = borrowBalanceOf[account];
+        if (debt == 0) return false;
+        uint256 liquidity;
+        for (uint256 i; i < assets.length; i++) {
+            IComet.AssetInfo memory a = assets[i];
+            uint256 value = collateral[account][a.asset] * getPrice(a.priceFeed) / a.scale;
+            liquidity += value * a.liquidateCollateralFactor / 1e18;
+        }
+        return liquidity < debt * getPrice(baseToken) / baseScale;
+    }
+
+    function absorb(address absorber, address[] calldata list) external {
+        for (uint256 j; j < list.length; j++) {
+            address account = list[j];
+            require(isLiquidatable(account), "NotLiquidatable");
+            for (uint256 i; i < assets.length; i++) {
+                address asset = assets[i].asset;
+                getCollateralReserves[asset] += collateral[account][asset];
+                collateral[account][asset] = 0;
+            }
+            uint256 debt = borrowBalanceOf[account];
+            reserves -= int256(debt);
+            borrowBalanceOf[account] = 0;
+            emit AbsorbDebt(absorber, account, debt, 0);
+        }
+    }
+
+    function quoteCollateral(address asset, uint256 baseAmount) public view returns (uint256) {
+        IComet.AssetInfo memory a;
+        for (uint256 i; i < assets.length; i++) if (assets[i].asset == asset) a = assets[i];
+        uint256 discount = storeFrontPriceFactor * (1e18 - a.liquidationFactor) / 1e18;
+        uint256 priceDiscounted = getPrice(asset) * (1e18 - discount) / 1e18;
+        return getPrice(baseToken) * baseAmount * a.scale / priceDiscounted / baseScale;
+    }
+
+    function buyCollateral(address asset, uint256 minAmount, uint256 baseAmount, address recipient) external {
+        require(reserves < 0 || uint256(reserves) < targetReserves, "NotForSale");
+        uint256 amount = quoteCollateral(asset, baseAmount);
+        require(amount >= minAmount, "TooMuchSlippage");
+        require(amount <= getCollateralReserves[asset], "InsufficientReserves");
+        MockERC20(baseToken).transferFrom(msg.sender, address(this), baseAmount);
+        reserves += int256(baseAmount);
+        getCollateralReserves[asset] -= amount;
+        MockERC20(asset).transfer(recipient, amount);
+        emit BuyCollateral(msg.sender, asset, baseAmount, amount);
+    }
+}

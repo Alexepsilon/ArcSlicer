@@ -1,9 +1,10 @@
 @echo off
-rem Starts the bot and the monitor (minimised) every time you log in to Windows.
+rem Starts the bot, the Compound engine and the monitor (minimised) every time you log in to Windows.
 set STARTUP=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup
 (
 echo @echo off
 echo start "liqbot" /min "%~dp0run_bot.bat"
+echo start "liqbot compound" /min "%~dp0run_bot.bat" compound
 echo start "liqbot monitor" /min "%~dp0run_monitor.bat"
 ) > "%STARTUP%\liqbot.bat"
 echo Installed: %STARTUP%\liqbot.bat

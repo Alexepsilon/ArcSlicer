@@ -159,3 +159,38 @@ interface IBalancerVault {
     function flashLoan(address recipient, address[] calldata tokens, uint256[] calldata amounts, bytes calldata userData)
         external;
 }
+
+/// Compound v3 (Comet). Only what the bot reads or calls.
+interface IComet {
+    struct AssetInfo {
+        uint8 offset;
+        address asset;
+        address priceFeed;
+        uint64 scale;
+        uint64 borrowCollateralFactor;
+        uint64 liquidateCollateralFactor;
+        uint64 liquidationFactor;
+        uint128 supplyCap;
+    }
+
+    event Withdraw(address indexed src, address indexed to, uint256 amount);
+    event AbsorbDebt(address indexed absorber, address indexed borrower, uint256 basePaidOut, uint256 usdValue);
+    event BuyCollateral(address indexed buyer, address indexed asset, uint256 baseAmount, uint256 collateralAmount);
+
+    function baseToken() external view returns (address);
+    function baseTokenPriceFeed() external view returns (address);
+    function baseScale() external view returns (uint256);
+    function numAssets() external view returns (uint8);
+    function getAssetInfo(uint8 i) external view returns (AssetInfo memory);
+    function getPrice(address priceFeed) external view returns (uint256);
+    function storeFrontPriceFactor() external view returns (uint256);
+    function targetReserves() external view returns (uint256);
+    function getReserves() external view returns (int256);
+    function getCollateralReserves(address asset) external view returns (uint256);
+    function quoteCollateral(address asset, uint256 baseAmount) external view returns (uint256);
+    function isLiquidatable(address account) external view returns (bool);
+    function borrowBalanceOf(address account) external view returns (uint256);
+    function userCollateral(address account, address asset) external view returns (uint128 balance, uint128 reserved);
+    function absorb(address absorber, address[] calldata accounts) external;
+    function buyCollateral(address asset, uint256 minAmount, uint256 baseAmount, address recipient) external;
+}

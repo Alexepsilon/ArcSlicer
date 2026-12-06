@@ -25,6 +25,15 @@ def _arb_rows(store: Store) -> list[dict]:
         return []
 
 
+def _comp_rows(store: Store) -> list[dict]:
+    try:
+        return store.rows(
+            "SELECT comet, address, health, coll_usd, debt_usd FROM comet_accounts "
+            "WHERE health IS NOT NULL AND debt_usd >= 5 ORDER BY health LIMIT 15")
+    except Exception:  # the Compound engine has never run: no table yet
+        return []
+
+
 def state(store: Store, mode: str) -> dict:
     status = store.get("status", {}) or {}
     start = status.get("start_balance", 550.0)
@@ -57,6 +66,8 @@ def state(store: Store, mode: str) -> dict:
         "events": store.rows("SELECT ts, level, msg FROM events ORDER BY id DESC LIMIT 60"),
         "arb_status": store.get("arb_status", {}) or {},
         "arb": _arb_rows(store),
+        "comp_status": store.get("comp_status", {}) or {},
+        "comp_risky": _comp_rows(store),
     }
 
 
