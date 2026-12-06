@@ -62,7 +62,7 @@ def main(market: str, reaction: float = 6.0) -> None:
             out.append(r)
             if i % 25 == 0:
                 print(f"  {i}/{len(events)}", flush=True)
-    (HERE / "real" / f"{market}_exec.json").write_text(json.dumps(dict(market=market, reaction=reaction, need_blocks=need,
+    (HERE / "real" / f"{market}_exec{os.environ.get('SUFFIX', '')}.json").write_text(json.dumps(dict(market=market, reaction=reaction, need_blocks=need,
                                                                          total=len(data["events"]), eligible=eligible, days=data["days"],
                                                                          total_events=data.get("total_events", len(data["events"])), results=out), indent=0))
     by = {}

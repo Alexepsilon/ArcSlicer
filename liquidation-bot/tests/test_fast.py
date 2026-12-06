@@ -11,7 +11,8 @@ from liqbot.chain import FailoverProvider
 from liqbot.fast import FastEngine, Notifier
 from liqbot.planner import WAD
 
-FAST = dict(poll_seconds=0, log_seconds=0, hot_check_seconds=0, full_rescan_seconds=3600, background=False)
+FAST = dict(poll_seconds=0, log_seconds=0, hot_check_seconds=0, full_rescan_seconds=3600, background=False,
+            prearm=False)
 
 
 def engine(market, mode="paper", **kw):
@@ -148,3 +149,61 @@ def test_local_health_calibrates_to_rules_it_does_not_model(market):
     market.set_eth_price(1800)  # still caught on the next tick
     eng.run_once()
     assert [t["user"] for t in store.rows("SELECT user FROM trades")] == [user]
+
+
+def _future(market, eng, usd):
+    """Make the chain's 'future' (pending price unlocked) show ETH at `usd`, like a DualAggregator
+    that has stored a new price which is not live yet."""
+    tester = market.w3.provider.ethereum_tester
+    chain = eng.chain
+
+    lock = threading.Lock()  # the bot simulates routes in parallel; snapshots must not interleave
+
+    def at_future(fn):
+        def wrapped(*args):
+            with lock:
+                return run(fn, args)
+        return wrapped
+
+    def run(fn, args):
+        snap = tester.take_snapshot()
+        market.set_eth_price(usd)
+        try:
+            return fn(*args)
+        finally:
+            tester.revert_to_snapshot(snap)
+
+    chain.prices_at = at_future(lambda t: chain.prices())
+    chain.health_at = at_future(lambda users, t: chain.health(users))
+    chain.simulate_at = at_future(lambda params, t: chain.simulate(params))
+
+
+def test_liquidation_is_armed_before_the_price_unlocks(market):
+    eng, store = engine(market, prearm=True, fire_delay=3600)
+    user = market.w3.eth.accounts[5]
+    market.open_position(user)  # health 1.07 now
+    eng.run_once()
+    _future(market, eng, 1800)  # a 10% drop is stored on-chain, not live yet
+    eng.last_future = 0
+    eng.run_once()
+    assert user in eng.armed and store.rows("SELECT * FROM trades") == []
+    eng.armed[user]["fire_at"] = 0  # the unlock second arrives
+    eng.run_once()
+    trades = store.rows("SELECT * FROM trades")
+    assert [t["user"] for t in trades] == [user] and trades[0]["note"].startswith("pre-armed")
+    assert eng.armed_stats["fired"] == 1
+
+
+def test_armed_position_taken_first_is_not_booked(market):
+    eng, store = engine(market, prearm=True, fire_delay=3600)
+    user = market.w3.eth.accounts[5]
+    market.open_position(user)
+    eng.run_once()
+    _future(market, eng, 1800)
+    eng.last_future = 0
+    eng.run_once()
+    assert user in eng.armed
+    eng.chain.health_at = lambda users, t: {}  # someone else liquidated it before the unlock
+    eng.armed[user]["fire_at"] = 0
+    eng.run_once()
+    assert store.rows("SELECT * FROM trades") == [] and eng.armed_stats["taken_first"] == 1

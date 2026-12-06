@@ -335,6 +335,47 @@ class Chain:
         return int((base_fee or self.w3.eth.gas_price) * self.cfg.gas_price_multiplier)
 
     # --- liquidator ------------------------------------------------------
+    # --- the future: eth_call with the block time moved forward ---------------
+    # Aave's Chainlink feeds on Arbitrum (DualAggregator) store each new price ~31 s before the
+    # public price path returns it. Simulating at a later timestamp reveals it early.
+    def call_at(self, to: str, data: bytes, at_time: int, state=None, sender=None) -> bytes:
+        tx = {"to": to, "data": Web3.to_hex(data)}
+        if sender:
+            tx["from"] = sender
+        resp = self.w3.provider.make_request("eth_call", [tx, "latest", state or {}, {"time": hex(int(at_time))}])
+        if "error" in resp:
+            raise RuntimeError(str(resp["error"])[:200])
+        return bytes.fromhex(resp["result"][2:])
+
+    def prices_at(self, at_time: int) -> dict[str, int]:
+        assets = list(self.reserves)
+        if self.native not in self.reserves:
+            assets.append(self.native)
+        data = self.oracle.encode_abi("getAssetsPrices", args=[assets])
+        values = self.w3.codec.decode(["uint256[]"], self.call_at(self.oracle.address, bytes.fromhex(data[2:]), at_time))[0]
+        return dict(zip(assets, values))
+
+    def health_at(self, users: list[str], at_time: int) -> dict[str, tuple[int, int, int]]:
+        calls = [(self.pool.address, True, self.pool.encode_abi("getUserAccountData", args=[u])) for u in users]
+        data = self.multicall3.encode_abi("aggregate3", args=[calls])
+        out = self.call_at(self.multicall3.address, bytes.fromhex(data[2:]), at_time)
+        results = self.w3.codec.decode(["(bool,bytes)[]"], out)[0]
+        health = {}
+        for user, (ok, ret) in zip(users, results):
+            if ok:
+                coll, debt, _, _, _, hf = self.w3.codec.decode(["uint256"] * 6, ret)
+                health[user] = (coll, debt, hf)
+        return health
+
+    def simulate_at(self, params: tuple, at_time: int) -> int | None:
+        """Like simulate, but at a future timestamp (pending prices unlocked)."""
+        data = self.liquidator.encode_abi("liquidate", args=[params])
+        try:
+            out = self.call_at(self.liquidator.address, bytes.fromhex(data[2:]), at_time, self.override, self.owner)
+        except Exception:
+            return None
+        return self.w3.codec.decode(["uint256"], out)[0]
+
     def simulate(self, params: tuple, block="latest") -> int | None:
         """Profit in debt-asset units if the liquidation would succeed, else None."""
         try:

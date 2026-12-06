@@ -69,6 +69,11 @@ class FastEngine(Engine):
         self.rescan_total = 0
         self.rescan_began = self.next_slice = 0.0
         self.bg = None  # the background check in flight
+        self.pending_prices: dict[str, tuple[int, int]] = {}  # asset -> (stored price, unlock timestamp)
+        self.armed: dict[str, dict] = {}  # user -> prepared liquidation waiting for a price unlock
+        self.armed_stats = {"armed": 0, "fired": 0, "taken_first": 0}
+        self.last_future = 0.0
+        self.future_tried: set[tuple[str, int]] = set()  # (user, unlock) already checked
         self.bg_chain = chain
         self._gas_price = (0, 0.0)
         self.gas_units = cfg.gas_fallback
@@ -85,11 +90,12 @@ class FastEngine(Engine):
         the on-chain value (covers e-mode thresholds and other rules the plain formula misses)."""
         return self._raw_hf(user) * self.scale.get(user, 1.0)
 
-    def _raw_hf(self, user: str) -> float:
+    def _raw_hf(self, user: str, prices: dict | None = None) -> float:
+        prices = prices or self.prices
         coll = debt = 0
         for p in self.book.get(user, ()):
             r = self.chain.reserves.get(p.asset)
-            price = self.prices.get(p.asset, 0)
+            price = prices.get(p.asset, 0)
             if r is None or not price:
                 continue
             if p.collateral:
@@ -171,6 +177,86 @@ class FastEngine(Engine):
         self.store.add_borrowers(borrowers)
         self.store.set("last_block", head)
         return users
+
+    # --- pre-arming on pending prices ----------------------------------------
+    def unlock_time(self, asset: str, target: int, now: int, probes: dict) -> int:
+        """First timestamp at which the oracle returns the pending price (binary search). `probes`
+        caches oracle reads by timestamp: feeds updated together share them, so this costs ~6 calls."""
+        lo, hi = now, now + self.cfg.lookahead_seconds
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if mid not in probes:
+                probes[mid] = self.chain.prices_at(mid)
+            if probes[mid].get(asset) == target:
+                hi = mid
+            else:
+                lo = mid
+        return hi
+
+    def scan_future(self) -> None:
+        """Reads prices that are stored on-chain but not live yet, finds the positions they will
+        make liquidatable, verifies the liquidation at the unlock time and arms it."""
+        now = int(time.time())
+        future = self.chain.prices_at(now + self.cfg.lookahead_seconds)
+        changed = {a for a, p in future.items() if p != self.prices.get(a)}
+        self.pending_prices = {a: v for a, v in self.pending_prices.items() if a in changed}
+        probes: dict[int, dict] = {}
+        for a in changed:
+            if self.pending_prices.get(a, (None,))[0] != future[a]:
+                self.pending_prices[a] = (future[a], self.unlock_time(a, future[a], now, probes))
+                sym = self.chain.reserves[a].symbol if a in self.chain.reserves else a[:8]
+                old = self.prices.get(a) or 1
+                self.store.log(f"pending price: {sym} {100 * (future[a] / old - 1):+.2f}% unlocks in "
+                               f"{self.pending_prices[a][1] - now} s")
+        if not changed:
+            self.future_tried.clear()
+            return
+        merged = {**self.prices, **{a: future[a] for a in changed}}
+        limit = 1 + self.cfg.local_margin
+        users = [u for u in self.book if u not in self.armed and u not in self.paper_done
+                 and self._raw_hf(u, merged) * self.scale.get(u, 1.0) < limit]
+        if not users:
+            return
+        by_unlock: dict[int, list[str]] = {}
+        for user in users:
+            assets = {p.asset for p in self.book.get(user, ())} & changed
+            unlock = max((self.pending_prices[a][1] for a in assets), default=now)
+            if (user, unlock) not in self.future_tried:  # each position is checked once per price update
+                self.future_tried.add((user, unlock))
+                by_unlock.setdefault(unlock, []).append(user)
+        doomed = []
+        for unlock, group in by_unlock.items():
+            for i in range(0, len(group), 200):
+                for user, (coll, debt, hf) in self.chain.health_at(group[i : i + 200], unlock).items():
+                    if debt and hf < WAD:
+                        doomed.append((user, hf, unlock))
+        for user, hf, unlock in doomed:
+            opp = self.evaluate(user, hf, at_time=unlock, prices=merged)
+            if opp and self.is_profitable(opp):
+                self.armed[user] = dict(opp=opp, fire_at=unlock + self.cfg.fire_delay, unlock=unlock,
+                                        armed_at=time.time())
+                self.armed_stats["armed"] += 1
+                self.store.log(f"ARMED {user}: becomes liquidatable at the price unlock in {unlock - now} s, "
+                               f"expected net {opp.net_base:+.2f}", "trade")
+
+    def fire_armed(self) -> None:
+        now = time.time()
+        for user, a in list(self.armed.items()):
+            if now < a["fire_at"]:
+                continue
+            del self.armed[user]
+            ahead = int(a["unlock"] - a["armed_at"])
+            note = f"pre-armed {ahead} s before the price unlock"
+            if self.cfg.mode == "paper":
+                # Still open at the unlock? The price-auction winner may have taken it already.
+                health = self.chain.health_at([user], a["unlock"]).get(user)
+                if not health or health[2] >= WAD:
+                    self.armed_stats["taken_first"] += 1
+                    self.store.log(f"armed {user} was taken before the unlock (price-auction winner)")
+                    continue
+            self.armed_stats["fired"] += 1
+            self.last_reaction_ms = int((now - a["unlock"]) * 1000)
+            self.act(a["opp"], note=note)
 
     def background_job(self, now: float):
         """Next safety-net check, or None. Two kinds, kept off the main loop so it only ever waits on
@@ -273,11 +359,14 @@ class FastEngine(Engine):
         rank = self.route_rank.get((cand.collateral, cand.debt), [])
         return sorted(routes, key=lambda r: rank.index(r.label) if r.label in rank else len(rank))
 
-    def evaluate(self, user: str, hf: int, block="latest", block_number: int = 0) -> Opportunity | None:
+    def evaluate(self, user: str, hf: int, block="latest", block_number: int = 0,
+                 at_time: int | None = None, prices: dict | None = None) -> Opportunity | None:
+        """Best liquidation for a user now, or (with at_time and prices) at a future unlock time."""
         if block != "latest":  # backtests use the simple path
             return super().evaluate(user, hf, block, block_number)
         chain = self.chain
-        prices = self.prices or chain.prices()
+        prices = prices or self.prices or chain.prices()
+        simulate = chain.simulate if at_time is None else (lambda p: chain.simulate_at(p, at_time))
         pool = chain.pool.address
         cands = candidates(chain.positions(user), chain.reserves, prices, hf)
         if not cands:
@@ -289,7 +378,7 @@ class FastEngine(Engine):
             for cand, route in jobs:
                 params = (pool, pool, cand.collateral, cand.debt, user, cand.debt_to_cover,
                           route.kind, route.router, route.path, 0)
-                futures.append((cand, route, params, self.workers.submit(chain.simulate, params)))
+                futures.append((cand, route, params, self.workers.submit(simulate, params)))
             found = []
             for cand, route, params, fut in futures:
                 profit = fut.result()
@@ -337,9 +426,9 @@ class FastEngine(Engine):
                     why = "no working swap route" if opp is None else f"net {opp.net_base:+.2f} too small"
                     self.store.log(f"skip {user} (HF {hf_float(hf):.3f}): {why}")
 
-    def act(self, opp: Opportunity) -> None:
+    def act(self, opp: Opportunity, note: str | None = None) -> None:
         row = self.trade_row(opp)
-        note = f"decided in {self.last_reaction_ms} ms"
+        note = note or f"decided in {self.last_reaction_ms} ms"
         if self.cfg.mode == "paper":
             self.paper_done.add(opp.user)
             self.store.add_trade(mode="paper", status="paper", note=note, **row)
@@ -420,6 +509,14 @@ class FastEngine(Engine):
             self.last_events = t0
         self.head = max(self.head, block)
 
+        if self.cfg.prearm and t0 - self.last_future >= self.cfg.future_seconds:
+            self.last_future = t0
+            try:
+                self.scan_future()
+            except Exception as exc:
+                self.store.log(f"pending-price scan failed: {type(exc).__name__}: {str(exc)[:200]}", "warn")
+        if self.armed:
+            self.fire_armed()
         if moved:
             limit = 1 + self.cfg.local_margin
             suspects |= {u for u in self.book if self.local_hf(u) < limit}
@@ -446,6 +543,8 @@ class FastEngine(Engine):
             "lowest_hf": lowest, "tick_ms": tick_ms, "reaction_ms": self.last_reaction_ms,
             "rpc": endpoint.split("//")[-1].split("/")[0], "pending": len(self.pending),
             "start_balance": self.cfg.paper_start_balance,
+            "armed_now": len(self.armed), **{f"prearm_{k}": v for k, v in self.armed_stats.items()},
+            "pending_prices": len(self.pending_prices),
         })
         self.last_status = time.time()
 
