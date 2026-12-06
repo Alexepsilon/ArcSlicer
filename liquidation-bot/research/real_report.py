@@ -27,9 +27,12 @@ def our_net(e, gas_usd):
 
 def summary(d):
     ev = d["events"]
-    year = 365 / d["days"]
+    # when only a sample of events was analysed, scale counts and sums back up to the whole window
+    year = 365 / d["days"] * d.get("total_events", len(ev)) / max(d.get("sampled", len(ev)), 1)
+    scale = d.get("total_events", len(ev)) / max(d.get("sampled", len(ev)), 1)
     bt = d["block_time"]
-    out = dict(market=d["market"], days=d["days"], events=len(ev), per_year=len(ev) * year)
+    out = dict(market=d["market"], days=d["days"], events=round(len(ev) * scale), per_year=len(ev) * year,
+               sampled=d.get("sampled") if scale != 1 else None)
     if not ev:
         return out
     gross = np.array([e["gross_usd"] for e in ev])
@@ -46,7 +49,7 @@ def summary(d):
     total = sum(who.values()) or 1
     top = who.most_common()
     out.update(
-        debt_total=debt.sum(), gross_total=gross.sum(), gross_year=gross.sum() * year,
+        debt_total=debt.sum() * scale, gross_total=gross.sum() * scale, gross_year=gross.sum() * year,
         debt_median=float(np.median(debt)), gross_median=float(np.median(gross)), gross_p90=float(np.percentile(gross, 90)),
         gas_median=float(np.median(gas)), gas_p90=float(np.percentile(gas, 90)),
         liquidators=len(who), top1_share=top[0][1] / total, top3_share=sum(v for _, v in top[:3]) / total,
@@ -63,7 +66,8 @@ def summary(d):
         sel = [e for e, h in zip(ev, head) if h > need]
         nets = np.array([our_net(e, our_gas) for e in sel]) if sel else np.zeros(0)
         good = nets[nets > 1.0]
-        cap[lat] = dict(n=len(sel), profitable=len(good), net=float(good.sum()), net_year=float(good.sum() * year))
+        cap[lat] = dict(n=round(len(sel) * scale), profitable=round(len(good) * scale), net=float(good.sum() * scale),
+                        net_year=float(good.sum() * year))
     out["capture"] = cap
     return out
 

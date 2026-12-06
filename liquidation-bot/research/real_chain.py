@@ -14,6 +14,7 @@ Writes research/real/<market>.json. Needs archive RPC access (public endpoints b
 from __future__ import annotations
 
 import json
+import os
 import random
 import sys
 import threading
@@ -126,7 +127,12 @@ def main(name: str) -> None:
     print(f"{name}: head {head}, {block_time:.3f}s blocks, scanning {head - start} blocks ({m['days']} days)", flush=True)
 
     logs = scan_logs(rpc, m, start, head)
-    print(f"{name}: {len(logs)} liquidations", flush=True)
+    total_logs = len(logs)
+    print(f"{name}: {total_logs} liquidations", flush=True)
+    sample = int(os.environ.get("SAMPLE", "0"))
+    if sample and len(logs) > sample:
+        logs = random.Random(42).sample(logs, sample)  # uniform sample; totals are scaled back up in the report
+        print(f"{name}: analysing a random sample of {sample}", flush=True)
 
     tokens: dict[str, tuple[int, str]] = {}
 
@@ -205,6 +211,7 @@ def main(name: str) -> None:
     OUT.mkdir(exist_ok=True)
     (OUT / f"{name}.json").write_text(json.dumps(dict(
         market=name, head=head, start=start, days=m["days"], block_time=block_time, failed=failed, events=rows,
+        total_events=total_logs, sampled=len(logs),
     ), indent=0))
     print(f"{name}: done, {len(rows)} events, {failed} failed", flush=True)
 
