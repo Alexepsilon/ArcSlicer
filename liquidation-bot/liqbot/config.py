@@ -55,6 +55,15 @@ class Config:
     watch_hf: float = 1.25  # borrowers under this health factor are tracked locally, price by price
     local_margin: float = 0.01  # confirm on-chain when the local health estimate is below 1 + this
     balancer_vault: str = ""  # Balancer V2 vault: 0% fee flash loans when it holds enough of the debt asset
+    # arbitrage scanner (paper): `python -m liqbot arb`
+    arb_dexes: list = field(default_factory=list)  # [{name, kind: v3|v2, factory, quoter, fees | fee}]
+    arb_min_tvl: float = 20_000  # USD on each side of a pool
+    arb_min_edge: float = 0.0003  # marginal loop gain needed before quoting (0.03%)
+    arb_max_hops: int = 4
+    arb_max_candidates: int = 40
+    arb_min_profit: float = 0.25  # USD after fees and gas
+    arb_l1_fee_usd: float = 0.02  # rollup data fee cushion per transaction
+    arb_poll_seconds: float = 0.5
     prearm: bool = True  # read prices stored on-chain before they go live and prepare liquidations
     lookahead_seconds: int = 40  # how far ahead to look (Chainlink DualAggregator delay on Arbitrum: 31 s)
     future_seconds: float = 1.0  # how often to look
@@ -85,4 +94,7 @@ def load(path: str) -> Config:
         raw = tomllib.load(f)
     flat = {**raw.get("chain", {}), **raw.get("protocol", {}), **raw.get("bot", {})}
     flat["dexes"] = [Dex(**d) for d in raw.get("dex", [])]
+    arb = raw.get("arb", {})
+    flat.update({f"arb_{k}": v for k, v in arb.items() if k != "dex"})
+    flat["arb_dexes"] = arb.get("dex", [])
     return Config(**flat)

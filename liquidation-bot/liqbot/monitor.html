@@ -88,6 +88,12 @@
     <div class="card"><h2>Liquidations by anyone on this pool</h2><div class="scroll" id="market"></div></div>
   </div>
 
+  <div class="card section">
+    <h2>Arbitrage scanner (paper)</h2>
+    <div class="sub" id="arb-sum"></div>
+    <div class="scroll" id="arb"></div>
+  </div>
+
   <div class="card section"><h2>Bot log</h2><div id="log" class="mono"></div></div>
 </main>
 
@@ -227,6 +233,20 @@ function render(s) {
     { name: "Liquidator", get: r => short(r.liquidator), mono: true },
   ], s.market_liqs, "None seen since the bot started scanning.");
   if (s.market.n) $("market").prepend(el("div", s.market.n + " liquidations by " + s.market.who + " different liquidators", "sub"));
+  const a = s.arb_status || {};
+  $("arb-sum").textContent = a.ts
+    ? (s.now - a.ts < 60 ? "running" : "not responding") + " · " + (a.pools ?? 0) + " pools · " + (a.scans ?? 0)
+      + " scans · scan " + (a.ms ?? "–") + " ms · gaps found " + (a.n ?? 0) + ", of which " + (a.caught ?? 0)
+      + " lasted into a second scan (" + money(a.caught_usd) + " USD at best size)"
+    : "Not running. Start it with: python -m liqbot -c config.arbitrum.toml arb";
+  table($("arb"), [
+    { name: "Opened", get: r => when(r.first_ts) },
+    { name: "Loop", get: r => r.path },
+    { name: "Open for", get: r => r.scans <= 1 ? "one scan" : ((r.last_ts - r.first_ts).toFixed(1) + " s"), num: true },
+    { name: "Blocks", get: r => String(r.last_block - r.first_block + 1), num: true },
+    { name: "Best net", get: r => money(r.best_net, true), num: true },
+    { name: "Size", get: r => money(r.best_size), num: true },
+  ], s.arb || [], "No profitable loop seen yet. Gaps on big pools close fast; they show up during sharp moves.");
   const log = $("log"); log.replaceChildren();
   if (!s.events.length) log.append(el("div", "No log lines yet.", "empty"));
   for (const e of s.events) {

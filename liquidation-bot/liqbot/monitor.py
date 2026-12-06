@@ -18,6 +18,13 @@ PAGE = Path(__file__).with_name("monitor.html")
 MODES = ("paper", "live", "backtest")
 
 
+def _arb_rows(store: Store) -> list[dict]:
+    try:
+        return store.rows("SELECT * FROM arb_windows ORDER BY id DESC LIMIT 50")
+    except Exception:  # the scanner has never run: no table yet
+        return []
+
+
 def state(store: Store, mode: str) -> dict:
     status = store.get("status", {}) or {}
     start = status.get("start_balance", 550.0)
@@ -48,6 +55,8 @@ def state(store: Store, mode: str) -> dict:
         ),
         "market_liqs": store.rows("SELECT * FROM market_liqs ORDER BY block DESC LIMIT 15"),
         "events": store.rows("SELECT ts, level, msg FROM events ORDER BY id DESC LIMIT 60"),
+        "arb_status": store.get("arb_status", {}) or {},
+        "arb": _arb_rows(store),
     }
 
 

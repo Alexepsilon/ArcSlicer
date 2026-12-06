@@ -20,6 +20,7 @@ def main() -> None:
     mon = sub.add_parser("monitor", help="serve the read-only dashboard")
     mon.add_argument("--host", default="127.0.0.1")
     mon.add_argument("--port", type=int, default=8787)
+    sub.add_parser("arb", help="paper arbitrage scanner: measures how long DEX price loops stay open")
     sub.add_parser("deploy", help="deploy the FlashLiquidator contract (needs LIQBOT_PRIVATE_KEY)")
     args = ap.parse_args()
     cfg = config.load(args.config)
@@ -37,6 +38,10 @@ def main() -> None:
             FastEngine(cfg, Chain(cfg), Store(cfg.db_path)).run_forever()
         else:
             Engine(cfg, Chain(cfg), Store(cfg.db_path)).run_forever()
+    elif args.cmd == "arb":
+        from .arb import ArbScanner
+
+        ArbScanner(cfg, Chain(cfg), Store(cfg.db_path)).run_forever()
     elif args.cmd == "backtest":
         chain = Chain(cfg, force_virtual=True)
         to_block = args.to_block or chain.w3.eth.block_number
