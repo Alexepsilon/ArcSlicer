@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import random
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -28,9 +30,13 @@ def main(market: str, reaction: float = 6.0) -> None:
     data = json.loads((HERE / "real" / f"{market}.json").read_text())
     need = math.ceil(reaction / data["block_time"])
     events = [e for e in data["events"] if e["head_blocks"] > need]
+    eligible = len(events)
+    sample = int(os.environ.get("SAMPLE", "0"))
+    if sample and len(events) > sample:
+        events = random.Random(7).sample(events, sample)
     cfg = config.load(str(HERE / "configs" / f"{market}.toml"))
     cfg.db_path = ":memory:"
-    print(f"{market}: {len(events)} of {len(data['events'])} liquidations were still open after {reaction}s", flush=True)
+    print(f"{market}: {eligible} of {len(data['events'])} liquidations were still open after {reaction}s; testing {len(events)}", flush=True)
 
     def run(e):
         chain = Chain(cfg, force_virtual=True)
@@ -54,7 +60,8 @@ def main(market: str, reaction: float = 6.0) -> None:
             if i % 25 == 0:
                 print(f"  {i}/{len(events)}", flush=True)
     (HERE / "real" / f"{market}_exec.json").write_text(json.dumps(dict(market=market, reaction=reaction, need_blocks=need,
-                                                                         total=len(data["events"]), days=data["days"], results=out), indent=0))
+                                                                         total=len(data["events"]), eligible=eligible, days=data["days"],
+                                                                         total_events=data.get("total_events", len(data["events"])), results=out), indent=0))
     by = {}
     for r in out:
         by[r["result"]] = by.get(r["result"], 0) + 1
