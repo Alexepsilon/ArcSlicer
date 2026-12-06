@@ -44,7 +44,7 @@ def state(store: Store, mode: str) -> dict:
         "curve": curve,
         "trades": store.rows("SELECT * FROM trades WHERE mode=? ORDER BY id DESC LIMIT 100", (mode,)),
         "risky": store.rows(
-            "SELECT address, hf, coll_base, debt_base FROM borrowers WHERE hf IS NOT NULL ORDER BY hf LIMIT 15"
+            "SELECT address, hf, coll_base, debt_base FROM borrowers WHERE hf IS NOT NULL AND MIN(coll_base, debt_base) >= 5 ORDER BY hf LIMIT 15"
         ),
         "market_liqs": store.rows("SELECT * FROM market_liqs ORDER BY block DESC LIMIT 15"),
         "events": store.rows("SELECT ts, level, msg FROM events ORDER BY id DESC LIMIT 60"),

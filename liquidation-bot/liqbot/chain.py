@@ -37,6 +37,10 @@ POSITION_EVENTS = {
 SEL_RESERVE_DATA = Web3.keccak(text="getReserveData(address)")[:4]
 SEL_USER_CONFIG = Web3.keccak(text="getUserConfiguration(address)")[:4]
 SEL_BLOCK_NUMBER = Web3.keccak(text="getBlockNumber()")[:4]
+# On Arbitrum chains `block.number` inside a contract is the Ethereum L1 block; ArbSys gives the L2 one.
+ARBSYS = "0x0000000000000000000000000000000000000064"
+SEL_ARB_BLOCK_NUMBER = Web3.keccak(text="arbBlockNumber()")[:4]
+ARBITRUM_CHAINS = {42161, 42170, 421614}
 RETRYABLE = ("limit", "too many", "429", "timeout", "timed out", "unavailable", "502", "503", "504",
              "connection", "temporarily", "capacity", "unknown block", "header not found")
 
@@ -271,7 +275,9 @@ class Chain:
         assets = list(self.reserves)
         if self.native not in self.reserves:
             assets.append(self.native)
-        calls = [(self.multicall3.address, SEL_BLOCK_NUMBER),
+        block_call = ((ARBSYS, SEL_ARB_BLOCK_NUMBER) if self.chain_id in ARBITRUM_CHAINS
+                      else (self.multicall3.address, SEL_BLOCK_NUMBER))
+        calls = [block_call,
                  (self.oracle.address, self.oracle.encode_abi("getAssetsPrices", args=[assets]))]
         (ok1, b), (ok2, p) = self._aggregate([(t, False, d) for t, d in calls], "latest")
         block = int.from_bytes(b, "big")

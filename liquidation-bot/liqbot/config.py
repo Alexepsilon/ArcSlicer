@@ -54,6 +54,7 @@ class Config:
     log_seconds: float = 2.0  # how often to fetch new pool events
     watch_hf: float = 1.25  # borrowers under this health factor are tracked locally, price by price
     local_margin: float = 0.01  # confirm on-chain when the local health estimate is below 1 + this
+    background: bool = True  # safety-net checks on a worker thread (off in tests: eth-tester is single-threaded)
     full_rescan_seconds: float = 600  # re-check every borrower this often
     hot_check_seconds: float = 5  # re-check borrowers under hot_hf on-chain this often regardless
     route_width: int = 3  # routes simulated in parallel per candidate before trying the rest

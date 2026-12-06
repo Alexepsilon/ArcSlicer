@@ -11,7 +11,7 @@ from liqbot.chain import FailoverProvider
 from liqbot.fast import FastEngine, Notifier
 from liqbot.planner import WAD
 
-FAST = dict(poll_seconds=0, log_seconds=0, hot_check_seconds=0, full_rescan_seconds=3600)
+FAST = dict(poll_seconds=0, log_seconds=0, hot_check_seconds=0, full_rescan_seconds=3600, background=False)
 
 
 def engine(market, mode="paper", **kw):
@@ -121,3 +121,30 @@ def test_notifier(server):
     t = threading.Thread(target=n._post, args=("Paper liquidation", "net +5", "default"))
     t.start(); t.join()
     assert _Handler.calls == [("/topic", "Paper liquidation", b"net +5")]
+
+
+def test_dust_positions_are_not_watched(market):
+    eng, store = engine(market, min_profit=1000.0)  # every test position is now too small to pay
+    user = market.w3.eth.accounts[5]
+    market.open_position(user)
+    eng.run_once()
+    assert user not in eng.book
+    market.set_eth_price(1800)
+    eng.run_once()
+    assert store.rows("SELECT * FROM trades") == []
+    assert store.rows("SELECT hf FROM borrowers WHERE address = ?", (user,))  # still re-checked by rescans
+
+
+def test_local_health_calibrates_to_rules_it_does_not_model(market):
+    """E-mode and similar rules change the threshold on-chain; the local estimate must follow the chain."""
+    eng, store = engine(market)
+    user = market.w3.eth.accounts[5]
+    market.open_position(user)  # health 1.07
+    weth = market.weth.address
+    r = eng.chain.reserves[weth]
+    eng.chain.reserves[weth] = type(r)(**{**r.__dict__, "lt_bps": 9300})  # local formula now thinks 1.24
+    eng.run_once()
+    assert eng.local_hf(user) == pytest.approx(eng.chain.health([user])[user][2] / WAD, rel=1e-6)
+    market.set_eth_price(1800)  # still caught on the next tick
+    eng.run_once()
+    assert [t["user"] for t in store.rows("SELECT user FROM trades")] == [user]

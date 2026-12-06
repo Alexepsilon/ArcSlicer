@@ -17,6 +17,7 @@ import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import requests
 
@@ -30,6 +31,8 @@ from .store import Store
 GAS_PRICE_TTL = 30  # seconds
 RECEIPT_TIMEOUT = 120
 
+
+SLICE = 500  # borrowers per background rescan call
 
 class Notifier:
     """Phone alerts through an ntfy.sh topic (install the ntfy app and subscribe to the topic).
@@ -56,10 +59,17 @@ class FastEngine(Engine):
         super().__init__(cfg, chain, store)
         self.notify = notifier or Notifier(cfg.notify_url)
         self.book: dict[str, list] = {}  # watched borrower -> [UserReserve]
+        self.scale: dict[str, float] = {}  # on-chain health / locally computed health, per watched user
+        self.misses: dict[str, int] = {}  # consecutive unprofitable evaluations per borrower
         self.prices: dict[str, int] = {}
         self.head = 0
         self.started = False
         self.last_events = self.last_rescan = self.last_hot = self.last_status = 0.0
+        self.rescan_queue: list[str] = []
+        self.rescan_total = 0
+        self.rescan_began = self.next_slice = 0.0
+        self.bg = None  # the background check in flight
+        self.bg_chain = chain
         self._gas_price = (0, 0.0)
         self.gas_units = cfg.gas_fallback
         self.route_rank: dict[tuple[str, str], list[str]] = {}
@@ -71,6 +81,11 @@ class FastEngine(Engine):
 
     # --- local health ------------------------------------------------------
     def local_hf(self, user: str) -> float:
+        """Health from cached balances and the latest prices, scaled by the user's calibration against
+        the on-chain value (covers e-mode thresholds and other rules the plain formula misses)."""
+        return self._raw_hf(user) * self.scale.get(user, 1.0)
+
+    def _raw_hf(self, user: str) -> float:
         coll = debt = 0
         for p in self.book.get(user, ()):
             r = self.chain.reserves.get(p.asset)
@@ -89,35 +104,55 @@ class FastEngine(Engine):
             batch = users[i : i + 500]
             self.book.update(self.chain.positions_many(self.chain.user_assets(batch)))
 
-    def check(self, users) -> list[tuple[str, int, int]]:
-        """Confirms health on-chain, updates the watch list and the store.
-        Returns the liquidatable (user, hf, debt)."""
-        users = list(users)
+    def fetch(self, users, reload=(), chain: Chain | None = None):
+        """The RPC half of a check: on-chain health, plus balances for users new to the watch list or in
+        `reload`. Touches no engine state, so it can run on the background thread with its own chain."""
+        chain = chain or self.chain
+        users, reload = list(users), set(reload)
         if not users:
-            return []
-        health = self.chain.health(users)
+            return {}, {}
+        health = chain.health(users)
+        unit, watch_wad = chain.base_unit, int(self.cfg.watch_hf * WAD)
+        need = [u for u, (coll, debt, hf) in health.items()
+                if debt and hf < watch_wad and min(coll, debt) / unit * MAX_BONUS >= self.cfg.min_profit
+                and (u not in self.book or u in reload)]
+        positions = {}
+        for i in range(0, len(need), 500):
+            positions.update(chain.positions_many(chain.user_assets(need[i : i + 500])))
+        return health, positions
+
+    def apply(self, health, positions) -> list[tuple[str, int, int]]:
+        """The state half of a check: updates the watch list, calibration and store.
+        Returns the liquidatable (user, hf, debt)."""
         unit = self.chain.base_unit
         watch_wad = int(self.cfg.watch_hf * WAD)
-        rows, gone, under, to_load = [], [], [], []
+        self.book.update(positions)
+        rows, gone, under = [], [], []
         for user, (coll, debt, hf) in health.items():
             if debt == 0:
                 gone.append(user)
                 self.book.pop(user, None)
+                self.scale.pop(user, None)
                 continue
             rows.append((user, hf_float(hf), coll / unit, debt / unit))
-            if hf < watch_wad:
-                to_load.append(user)  # reload: positions may have changed
+            if min(coll, debt) / unit * MAX_BONUS < self.cfg.min_profit or hf >= watch_wad:
+                self.book.pop(user, None)  # healthy, or dust that even a full liquidation could not pay
+                self.scale.pop(user, None)
             else:
-                self.book.pop(user, None)
-            if hf < WAD:
-                under.append((user, hf, debt))
-            else:
+                raw = self._raw_hf(user)  # calibrate the local estimate against the chain
+                self.scale[user] = hf_float(hf) / raw if 0 < raw < math.inf else 1.0
+                if hf < WAD:
+                    under.append((user, hf, debt))
+            if hf >= WAD:
                 self.paper_done.discard(user)
         self.store.add_borrowers([r[0] for r in rows])
         self.store.update_health(rows)
         self.store.remove_borrowers(gone)
-        self.load_positions(to_load)
         return under
+
+    def check(self, users, reload=()) -> list[tuple[str, int, int]]:
+        """Confirms health on-chain right now (main thread). Returns the liquidatable (user, hf, debt)."""
+        return self.apply(*self.fetch(users, reload))
 
     # --- events and periodic work ------------------------------------------
     def sync_events(self, head: int) -> set[str]:
@@ -137,14 +172,44 @@ class FastEngine(Engine):
         self.store.set("last_block", head)
         return users
 
-    def full_rescan(self) -> list[tuple[str, int, int]]:
-        users = self.store.borrowers()
-        started = time.time()
-        under = self.check(users)
-        self.last_rescan = time.time()
-        self.store.log(f"rescanned {len(users)} borrowers in {self.last_rescan - started:.1f}s: "
-                       f"{len(self.book)} watched, {len(under)} liquidatable")
-        return under
+    def background_job(self, now: float):
+        """Next safety-net check, or None. Two kinds, kept off the main loop so it only ever waits on
+        prices and the positions that matter: every borrower near liquidation every hot_check_seconds
+        (catches anything the local estimate misses), and the whole borrower list once per
+        full_rescan_seconds in slices (finds positions drifting toward liquidation; refreshes balances)."""
+        if now - self.last_hot >= self.cfg.hot_check_seconds:
+            self.last_hot = now
+            hot = [u for u in self.book if self.local_hf(u) < self.cfg.hot_hf]
+            if hot:
+                return hot, ()
+        if now < self.next_slice:
+            return None
+        if not self.rescan_queue:
+            if self.rescan_began:
+                self.store.log(f"rescan cycle done in {now - self.rescan_began:.0f}s: {len(self.book)} watched")
+            self.rescan_queue = self.store.borrowers()
+            self.rescan_total = len(self.rescan_queue)
+            self.rescan_began = now
+        batch, self.rescan_queue = self.rescan_queue[:SLICE], self.rescan_queue[SLICE:]
+        self.next_slice = now + self.cfg.full_rescan_seconds * SLICE / max(self.rescan_total, SLICE)
+        return batch, batch
+
+    def run_background(self, now: float) -> None:
+        if self.bg is not None:
+            if not self.bg.done():
+                return
+            job, self.bg = self.bg, None
+            try:
+                self.handle(self.apply(*job.result()), now)
+            except Exception as exc:
+                self.store.log(f"background check failed: {type(exc).__name__}: {str(exc)[:200]}", "warn")
+        job = self.background_job(now)
+        if job is None:
+            return
+        if self.cfg.background:
+            self.bg = self.workers.submit(self.fetch, *job, self.bg_chain)
+        else:
+            self.handle(self.check(*job), now)
 
     def discover(self, head: int) -> None:
         """First run: find every borrower in the pool's history, saving progress as it goes
@@ -172,11 +237,27 @@ class FastEngine(Engine):
         self.store.log(f"discovery done: {len(self.store.borrowers())} borrowers")
 
     def start(self) -> None:
+        if self.cfg.background and self.cfg.rpc_urls:  # safety-net checks use a different endpoint
+            urls = self.cfg.rpc_urls
+            self.bg_chain = Chain(replace(self.cfg, rpc_url=urls[0], rpc_urls=[*urls[1:], self.cfg.rpc_url]))
         self.head = self.chain.w3.eth.block_number
         self.discover(self.head)
         self.head, self.prices = self.chain.tick()
         self.handle(self.full_rescan(), time.time())
         self.started = True
+
+    def full_rescan(self) -> list[tuple[str, int, int]]:
+        """Startup check. Borrowers last seen healthy or as dust wait for the background sweep, so a
+        restart is back to trading in seconds; only a first run checks everyone up front."""
+        min_size = self.cfg.min_profit / MAX_BONUS
+        users = [r["address"] for r in self.store.rows(
+            "SELECT address FROM borrowers WHERE hf IS NULL OR (hf < ? AND MIN(coll_base, debt_base) >= ?)",
+            (self.cfg.watch_hf * 1.05, min_size))]
+        started = time.time()
+        under = self.check(users)
+        self.store.log(f"checked {len(users)} borrowers in {time.time() - started:.1f}s: "
+                       f"{len(self.book)} watched, {len(under)} liquidatable")
+        return under
 
     def gas_price(self) -> int:
         price, at = self._gas_price
@@ -248,9 +329,13 @@ class FastEngine(Engine):
                 self.last_reaction_ms = reaction
                 self.act(opp)
             else:
-                self.retry_at[user] = self.tick + RETRY_TICKS
-                why = "no working swap route" if opp is None else f"net {opp.net_base:+.2f} too small"
-                self.store.log(f"skip {user} (HF {hf_float(hf):.3f}): {why}")
+                # back off on positions that stay unprofitable: 15 ticks, then 30, 60 ... up to ~8 minutes
+                misses = self.misses.get(user, 0)
+                self.misses[user] = misses + 1
+                self.retry_at[user] = self.tick + RETRY_TICKS * 2 ** min(misses, 6)
+                if misses == 0:
+                    why = "no working swap route" if opp is None else f"net {opp.net_base:+.2f} too small"
+                    self.store.log(f"skip {user} (HF {hf_float(hf):.3f}): {why}")
 
     def act(self, opp: Opportunity) -> None:
         row = self.trade_row(opp)
@@ -328,21 +413,19 @@ class FastEngine(Engine):
         self.prices = prices
         suspects: set[str] = set()
 
+        changed: set[str] = set()
         if block > self.head and t0 - self.last_events >= self.cfg.log_seconds:
-            suspects |= self.sync_events(block)
+            changed = self.sync_events(block)
+            suspects |= changed
             self.last_events = t0
         self.head = max(self.head, block)
 
-        if t0 - self.last_rescan >= self.cfg.full_rescan_seconds:
-            self.handle(self.full_rescan(), t0)
         if moved:
             limit = 1 + self.cfg.local_margin
             suspects |= {u for u in self.book if self.local_hf(u) < limit}
-        if t0 - self.last_hot >= self.cfg.hot_check_seconds:
-            suspects |= {u for u in self.book if self.local_hf(u) < self.cfg.hot_hf}
-            self.last_hot = t0
         if suspects:
-            self.handle(self.check(suspects), t0)
+            self.handle(self.check(suspects, reload=changed), t0)
+        self.run_background(t0)
         if self.pending:
             self.process_receipts()
 
@@ -352,11 +435,12 @@ class FastEngine(Engine):
         self.tick += 1
 
     def write_status(self, block: int, tick_ms: int) -> None:
-        lowest = self.store.rows("SELECT MIN(hf) hf FROM borrowers WHERE hf IS NOT NULL")[0]["hf"]
+        lowest = self.store.rows("SELECT MIN(hf) hf FROM borrowers WHERE hf IS NOT NULL AND MIN(coll_base, debt_base) >= ?", (self.cfg.min_profit / MAX_BONUS,))[0]["hf"]
         endpoint = getattr(self.chain.w3.provider, "endpoint", "")
         self.store.set("status", {
             "ts": time.time(), "mode": self.cfg.mode, "engine": "fast", "chain_id": self.chain.chain_id,
-            "block": block, "borrowers": len(self.store.borrowers()), "watched": len(self.book),
+            "block": block, "borrowers": self.store.rows("SELECT COUNT(*) n FROM borrowers")[0]["n"],
+            "watched": len(self.book),
             "hot": sum(1 for u in self.book if self.local_hf(u) < self.cfg.hot_hf),
             "liquidatable": sum(1 for u in self.book if self.local_hf(u) < 1),
             "lowest_hf": lowest, "tick_ms": tick_ms, "reaction_ms": self.last_reaction_ms,
