@@ -173,3 +173,28 @@ def test_armed_purchase_taken_first_is_not_booked(market, comet):
     next(iter(eng.armed.values()))["fire_at"] = 0
     eng.run_once()
     assert store.rows("SELECT * FROM trades") == [] and eng.stats["taken_first"] == 1
+    miss = store.near_misses("paper")[0]
+    assert (miss["engine"], miss["user"], miss["reason"]) == ("compound", user, "taken_first")
+    assert (miss["collateral"], miss["debt"]) == ("WETH", "USDC") and miss["net_usd"] > 0
+
+    again = CompoundEngine(eng.cfg, eng.chain, store)  # a restart keeps the counters
+    assert again.stats == eng.stats and again.stats["armed"] == 1
+
+
+def test_failed_check_at_the_unlock_is_not_called_a_loss_to_a_rival(market, comet):
+    user = market.w3.eth.accounts[5]
+    open_position(market, comet, user)
+    eng, store = engine(market, comet, prearm=True, fire_delay=3600)
+    eng.run_once()
+    _future(market, eng, 1850)
+    eng.last_future = 0
+    eng.run_once()
+    eng.cfg.prearm = False  # only the armed purchase is handled in this tick
+
+    def down(*a, **k):
+        raise ConnectionError("rpc down")
+    eng.chain.call_at = down
+    next(iter(eng.armed.values()))["fire_at"] = 0
+    eng.run_once()
+    assert eng.stats["unchecked"] == 1 and eng.stats["taken_first"] == 0
+    assert [m["reason"] for m in store.near_misses("paper")] == ["unchecked"]

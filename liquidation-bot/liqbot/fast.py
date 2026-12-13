@@ -71,7 +71,10 @@ class FastEngine(Engine):
         self.bg = None  # the background check in flight
         self.pending_prices: dict[str, tuple[int, int]] = {}  # asset -> (stored price, unlock timestamp)
         self.armed: dict[str, dict] = {}  # user -> prepared liquidation waiting for a price unlock
-        self.armed_stats = {"armed": 0, "fired": 0, "taken_first": 0}
+        self.stats_key = f"prearm_stats_{cfg.mode}"  # counters survive restarts
+        self.armed_stats = {"armed": 0, "fired": 0, "taken_first": 0, "unchecked": 0, "since": time.time(),
+                            **(store.get(self.stats_key) or {})}
+        store.set(self.stats_key, self.armed_stats)
         self.last_future = 0.0
         self.vault_balance: dict[str, tuple[int, float]] = {}
         self.future_tried: set[tuple[str, int]] = set()  # (user, unlock) already checked
@@ -208,7 +211,7 @@ class FastEngine(Engine):
                 sym = self.chain.reserves[a].symbol if a in self.chain.reserves else a[:8]
                 old = self.prices.get(a) or 1
                 self.store.log(f"pending price: {sym} {100 * (future[a] / old - 1):+.2f}% unlocks in "
-                               f"{self.pending_prices[a][1] - now} s")
+                               f"{self.pending_prices[a][1] - now} s", "price")
         if not changed:
             self.future_tried.clear()
             return
@@ -236,9 +239,22 @@ class FastEngine(Engine):
             if opp and self.is_profitable(opp):
                 self.armed[user] = dict(opp=opp, fire_at=unlock + self.cfg.fire_delay, unlock=unlock,
                                         armed_at=time.time())
-                self.armed_stats["armed"] += 1
+                self.count("armed")
                 self.store.log(f"ARMED {user}: becomes liquidatable at the price unlock in {unlock - now} s, "
                                f"expected net {opp.net_base:+.2f}", "trade")
+
+    def count(self, what: str) -> None:
+        self.armed_stats[what] += 1
+        self.store.set(self.stats_key, self.armed_stats)
+
+    def near_miss(self, user: str, a: dict, reason: str, why: str, level: str) -> None:
+        opp = a["opp"]
+        row = self.trade_row(opp)
+        self.count(reason)
+        self.store.add_near_miss(engine="aave", mode=self.cfg.mode, armed_block=opp.block, block=self.head, user=user,
+                                 collateral=row["collateral"], debt=row["debt"], net_usd=opp.net_base,
+                                 ahead_s=a["unlock"] - a["armed_at"], reason=reason)
+        self.store.log(f"armed {user} {why}; expected net was {opp.net_base:+.2f}", level)
 
     def fire_armed(self) -> None:
         now = time.time()
@@ -250,12 +266,15 @@ class FastEngine(Engine):
             note = f"pre-armed {ahead} s before the price unlock"
             if self.cfg.mode == "paper":
                 # Still open at the unlock? The price-auction winner may have taken it already.
-                health = self.chain.health_at([user], a["unlock"]).get(user)
-                if not health or health[2] >= WAD:
-                    self.armed_stats["taken_first"] += 1
-                    self.store.log(f"armed {user} was taken before the unlock (price-auction winner)")
+                try:
+                    health = self.chain.health_at([user], a["unlock"]).get(user)
+                except Exception as exc:
+                    self.near_miss(user, a, "unchecked", f"could not be checked at the unlock ({type(exc).__name__})", "warn")
                     continue
-            self.armed_stats["fired"] += 1
+                if not health or health[2] >= WAD:
+                    self.near_miss(user, a, "taken_first", "was gone before the unlock", "trade")
+                    continue
+            self.count("fired")
             self.last_reaction_ms = int((now - a["unlock"]) * 1000)
             self.act(a["opp"], note=note)
 

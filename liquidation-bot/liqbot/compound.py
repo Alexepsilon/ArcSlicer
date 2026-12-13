@@ -170,7 +170,10 @@ class CompoundEngine:
         self.last_logs = self.last_rescan = self.last_hot = self.last_future = 0.0
         self.rescan_cursor = 0
         self.stats = dict(scans=0, evaluated=0, booked=0, rival_buys=0, rivals_after_us=0, pending_prices=0,
-                          armed=0, fired=0, taken_first=0, best_usd=None, best_what="")
+                          armed=0, fired=0, taken_first=0, unchecked=0, best_usd=None, best_what="", since=time.time())
+        last = store.get("comp_status") or {}  # counters survive restarts
+        if last.get("mode") == cfg.mode and "since" in last:
+            self.stats.update({k: last[k] for k in self.stats if k in last})
         self.failures = 0
 
     # --- setup ---------------------------------------------------------------
@@ -605,9 +608,10 @@ class CompoundEngine:
                     continue
                 opp = self.evaluate(m, m.assets[asset], [a], bal + m.for_sale.get(asset, 0), key, ahead, future[c])
                 if opp and opp.net_usd >= self.cfg.comp_min_profit:
-                    self.armed[key] = dict(opp=opp, fire_at=self.unlock_time(c, a, ahead), armed_at=time.time())
+                    self.armed[key] = dict(opp=opp, fire_at=self.unlock_time(c, a, ahead), armed_at=time.time(),
+                                           block=self.head)
                     self.stats["armed"] += 1
-                    self.store.log(f"compound pre-armed: {self.describe(opp)}, net {opp.net_usd:+.2f} USD at unlock")
+                    self.store.log(f"compound pre-armed: {self.describe(opp)}, net {opp.net_usd:+.2f} USD at unlock", "trade")
 
     def unlock_time(self, comet: str, account: str, ahead: int) -> int:
         """First second at which the account is liquidatable (binary search on isLiquidatable)."""
@@ -622,12 +626,22 @@ class CompoundEngine:
             lo, hi = (lo, mid) if yes else (mid, hi)
         return hi
 
-    def still_underwater(self, comet: str, account: str, at_time: int) -> bool:
+    def still_underwater(self, comet: str, account: str, at_time: int) -> bool | None:
+        """None when the chain could not be asked."""
         data = bytes.fromhex(self.comet.encode_abi("isLiquidatable", args=[account])[2:])
         try:
             return int.from_bytes(self.chain.call_at(comet, data, int(at_time)), "big") == 1
         except Exception:
-            return False
+            return None
+
+    def near_miss(self, arm: dict, reason: str, why: str, level: str) -> None:
+        opp = arm["opp"]
+        self.stats[reason] += 1
+        self.store.add_near_miss(engine="compound", mode=self.cfg.mode, armed_block=arm["block"], block=self.head,
+                                 user=opp.absorb[0], collateral=opp.asset.symbol, debt=opp.market.base_symbol,
+                                 net_usd=opp.net_usd, ahead_s=arm["fire_at"] - arm["armed_at"], reason=reason)
+        self.store.log(f"armed {self.describe(opp)} of {opp.absorb[0]} {why}; "
+                       f"expected net was {opp.net_usd:+.2f}", level)
 
     def fire_armed(self) -> None:
         now = time.time()
@@ -638,9 +652,14 @@ class CompoundEngine:
                 continue
             del self.armed[key]
             opp = arm["opp"]
-            if self.cfg.mode == "paper" and not self.still_underwater(opp.market.address, opp.absorb[0], arm["fire_at"]):
-                self.stats["taken_first"] += 1  # someone absorbed it before the unlock
-                continue
+            if self.cfg.mode == "paper":
+                open_still = self.still_underwater(opp.market.address, opp.absorb[0], arm["fire_at"])
+                if open_still is None:
+                    self.near_miss(arm, "unchecked", "could not be checked at the unlock", "warn")
+                    continue
+                if not open_still:
+                    self.near_miss(arm, "taken_first", "was gone before the unlock", "trade")
+                    continue
             self.stats["fired"] += 1
             wait = arm["fire_at"] - arm["armed_at"]
             self.act(arm["opp"], note=f"pre-armed {wait:.0f} s before the price unlock")

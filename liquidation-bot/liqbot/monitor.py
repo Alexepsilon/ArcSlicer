@@ -34,6 +34,13 @@ def _comp_rows(store: Store) -> list[dict]:
         return []
 
 
+def _near_misses(store: Store, mode: str) -> list[dict]:
+    try:
+        return store.near_misses(mode)
+    except Exception:  # the bot has not been restarted since this table was added
+        return []
+
+
 def state(store: Store, mode: str) -> dict:
     status = store.get("status", {}) or {}
     start = status.get("start_balance", 550.0)
@@ -63,7 +70,9 @@ def state(store: Store, mode: str) -> dict:
             "SELECT address, hf, coll_base, debt_base FROM borrowers WHERE hf IS NOT NULL AND MIN(coll_base, debt_base) >= 5 ORDER BY hf LIMIT 15"
         ),
         "market_liqs": store.rows("SELECT * FROM market_liqs ORDER BY block DESC LIMIT 15"),
-        "events": store.rows("SELECT ts, level, msg FROM events ORDER BY id DESC LIMIT 60"),
+        "near_misses": _near_misses(store, mode),
+        # price notices come every few seconds and would hide everything else
+        "events": store.rows("SELECT ts, level, msg FROM events WHERE level != 'price' ORDER BY id DESC LIMIT 200"),
         "arb_status": store.get("arb_status", {}) or {},
         "arb": _arb_rows(store),
         "comp_status": store.get("comp_status", {}) or {},

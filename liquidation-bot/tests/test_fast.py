@@ -9,6 +9,7 @@ from web3 import Web3
 
 from liqbot.chain import FailoverProvider
 from liqbot.fast import FastEngine, Notifier
+from liqbot.monitor import state
 from liqbot.planner import WAD
 
 FAST = dict(poll_seconds=0, log_seconds=0, hot_check_seconds=0, full_rescan_seconds=3600, background=False,
@@ -207,6 +208,50 @@ def test_armed_position_taken_first_is_not_booked(market):
     eng.armed[user]["fire_at"] = 0
     eng.run_once()
     assert store.rows("SELECT * FROM trades") == [] and eng.armed_stats["taken_first"] == 1
+    miss = store.near_misses("paper")[0]
+    assert (miss["engine"], miss["user"], miss["reason"], miss["taken_by"]) == ("aave", user, "taken_first", None)
+    assert miss["collateral"] == "WETH" and miss["net_usd"] > 0 and store.near_misses("live") == []
+    rival = market.w3.eth.accounts[7]
+    store.add_market_liq(tx_hash="aa", log_index=0, block=miss["block"], user=user, collateral="c", debt="d",
+                         liquidator=rival)
+    assert store.near_misses("paper")[0]["taken_by"] == rival
+    assert any(e["level"] == "trade" and user in e["msg"] for e in state(store, "paper")["events"])
+
+    again = FastEngine(eng.cfg, eng.chain, store)  # a restart keeps the counters
+    assert again.armed_stats == eng.armed_stats and again.armed_stats["armed"] == 1
+
+
+def test_failed_check_at_the_unlock_is_not_called_a_loss_to_a_rival(market):
+    eng, store = engine(market, prearm=True, fire_delay=3600)
+    user = market.w3.eth.accounts[5]
+    market.open_position(user)
+    eng.run_once()
+    _future(market, eng, 1800)
+    eng.last_future = 0
+    eng.run_once()
+
+    def down(users, t):
+        raise ConnectionError("rpc down")
+    eng.chain.health_at = down
+    eng.cfg.prearm = False  # only the armed position is handled in this tick
+    eng.armed[user]["fire_at"] = 0
+    eng.run_once()
+    assert eng.armed_stats["unchecked"] == 1 and eng.armed_stats["taken_first"] == 0
+    assert [m["reason"] for m in store.near_misses("paper")] == ["unchecked"]
+
+
+def test_price_notices_do_not_push_out_other_log_lines(market, monkeypatch):
+    _, _, store = market.make("paper")
+    monkeypatch.setattr("liqbot.store.KEEP_LINES", {"price": 5, "info": 3})
+    store.log("the one that matters", "trade")
+    for i in range(4):
+        store.log(f"routine {i}")
+    for i in range(50):
+        store.log(f"pending price: WETH {i}", "price")
+    kept = [r["msg"] for r in store.rows("SELECT msg FROM events WHERE level != 'price' ORDER BY id")]
+    assert kept == ["the one that matters", "routine 1", "routine 2", "routine 3"]
+    assert store.rows("SELECT COUNT(*) n FROM events WHERE level='price'")[0]["n"] == 5
+    assert [e["msg"] for e in state(store, "paper")["events"]] == kept[::-1]
 
 
 def test_zero_fee_balancer_flash_loan_is_used_when_the_vault_has_liquidity(market):

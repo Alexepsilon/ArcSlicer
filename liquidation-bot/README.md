@@ -14,6 +14,8 @@ be profitable the transaction reverts.
 
 ## Status: read this first
 
+- **Paused since 13 December 2026**, paper mode only. Where it stood and how to restart:
+  [RESUME.md](RESUME.md).
 - Everything is tested end to end against a **fake market on an in-memory chain** (49 tests),
   and the paper mode has run against **live Aave v3 on Arbitrum**. Live sending is tested on
   the fake chain only.
@@ -104,6 +106,11 @@ tailscale serve --bg 8787                     # reachable at https://<machine>.<
 
 The monitor is read-only and only reads the bot's database file. `tailscale serve` keeps it
 inside your tailnet. Do **not** use `tailscale funnel`, which would make it public.
+
+**Near-misses** lists every liquidation the bot prepared before a price unlock but could not book,
+with the profit it expected and who took it. The list and its counters survive restarts. The log
+keeps 20,000 trade, warning and error lines and 5,000 routine ones; the price notices that arrive
+every few seconds (level `price`) are capped separately and not shown in the monitor.
 
 ## Compound v3 (second market)
 

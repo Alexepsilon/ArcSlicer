@@ -83,6 +83,12 @@
     <div class="scroll" id="trades"></div>
   </div>
 
+  <div class="card section" id="misses-card">
+    <h2>Near-misses: prepared before a price unlock, not booked</h2>
+    <div class="sub" id="misses-sum"></div>
+    <div class="scroll" id="misses"></div>
+  </div>
+
   <div class="grid2">
     <div class="card"><h2>Riskiest borrowers (positions over 5 USD)</h2><div class="scroll" id="risky"></div></div>
     <div class="card"><h2>Liquidations by anyone on this pool</h2><div class="scroll" id="market"></div></div>
@@ -229,6 +235,24 @@ function render(s) {
     { name: "Head start", get: r => r.lead_blocks == null ? "–" : r.lead_blocks + " blk", num: true },
   ], s.trades, s.mode === "backtest" ? "No backtest has been run yet: python -m liqbot backtest --from-block N"
        : "Nothing yet. Liquidations are rare; quiet days are normal.");
+  $("misses-card").hidden = s.mode === "backtest";
+  const st = s.status, cs = s.comp_status || {};
+  const counts = (name, armed, fired, gone, unchecked, since) => since == null ? null : name + " since " + when(since)
+    + ": prepared " + armed + " · fired " + fired + " · gone first " + gone + " · could not check " + unchecked;
+  $("misses-sum").replaceChildren(...[
+    st.mode === s.mode && counts("Aave", st.prearm_armed, st.prearm_fired, st.prearm_taken_first, st.prearm_unchecked, st.prearm_since),
+    cs.mode === s.mode && counts("Compound", cs.armed, cs.fired, cs.taken_first, cs.unchecked, cs.since),
+  ].filter(Boolean).map(t => el("div", t)));
+  table($("misses"), [
+    { name: "Time", get: r => when(r.ts) },
+    { name: "Market", get: r => r.engine === "aave" ? "Aave" : "Compound" },
+    { name: "Borrower", get: r => short(r.user), mono: true },
+    { name: "Pair", get: r => r.collateral + " → " + r.debt },
+    { name: "Expected net", get: r => money(r.net_usd, true), num: true },
+    { name: "Prepared", get: r => r.ahead_s.toFixed(0) + " s ahead", num: true },
+    { name: "What happened", get: r => r.reason === "unchecked" ? "could not check (RPC error)"
+        : r.taken_by ? "taken by " + short(r.taken_by) : "gone, rival not identified" },
+  ], s.near_misses || [], "None yet.");
   table($("risky"), [
     { name: "Borrower", get: r => short(r.address), mono: true },
     { name: "Health", get: r => r.hf.toFixed(3), num: true },

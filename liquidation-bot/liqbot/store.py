@@ -17,8 +17,21 @@ CREATE TABLE IF NOT EXISTS trades (
 CREATE TABLE IF NOT EXISTS market_liqs (
     tx_hash TEXT, log_index INTEGER, block INTEGER, user TEXT, collateral TEXT, debt TEXT,
     liquidator TEXT, PRIMARY KEY (tx_hash, log_index));
+CREATE INDEX IF NOT EXISTS market_liqs_user ON market_liqs (user);
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, level TEXT, msg TEXT);
+CREATE INDEX IF NOT EXISTS events_level ON events (level);
+-- Liquidations prepared ahead of a price unlock that could not be booked when it came.
+-- reason: 'taken_first' (no longer open at the unlock) or 'unchecked' (the RPC check failed).
+CREATE TABLE IF NOT EXISTS near_misses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, engine TEXT, mode TEXT, armed_block INTEGER, block INTEGER,
+    user TEXT, collateral TEXT, debt TEXT, net_usd REAL, ahead_s REAL, reason TEXT);
+-- Price notices written before they had their own level.
+UPDATE events SET level='price' WHERE level='info' AND msg LIKE 'pending price:%';
 """
+
+# Log lines kept per level, so routine lines can never push out the ones that matter.
+KEEP_LINES = {"price": 1000, "info": 5000}
+KEEP_OTHER = 20000  # trade, warn, error
 
 # Trades with these statuses count toward the profit-and-loss balance.
 REALISED = ("paper", "success", "reverted", "capturable")
@@ -94,6 +107,20 @@ class Store:
         )
         self.db.commit()
 
+    def add_near_miss(self, **row) -> None:
+        row.setdefault("ts", time.time())
+        self.db.execute(
+            f"INSERT INTO near_misses ({','.join(row)}) VALUES ({','.join('?' * len(row))})", list(row.values()))
+        self.db.commit()
+
+    def near_misses(self, mode: str, limit: int = 100) -> list[dict]:
+        """Newest first. taken_by is the rival whose liquidation of that borrower was seen between
+        arming and the unlock (a few blocks of slack); None if nobody's was, e.g. the owner repaid."""
+        return self.rows(
+            "SELECT n.*, (SELECT liquidator FROM market_liqs m WHERE m.user=n.user "
+            "AND m.block BETWEEN n.armed_block AND n.block + 40 ORDER BY m.block LIMIT 1) taken_by "
+            "FROM near_misses n WHERE mode=? ORDER BY id DESC LIMIT ?", (mode, limit))
+
     def clear_mode(self, mode: str) -> None:
         self.db.execute("DELETE FROM trades WHERE mode=?", (mode,))
         self.db.commit()
@@ -101,7 +128,10 @@ class Store:
     def log(self, msg: str, level: str = "info") -> None:
         print(f"[{time.strftime('%H:%M:%S')}] {level.upper():5} {msg}", flush=True)
         self.db.execute("INSERT INTO events (ts, level, msg) VALUES (?,?,?)", (time.time(), level, msg))
-        self.db.execute("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - 2000")
+        self.db.execute(
+            "DELETE FROM events WHERE level=? AND id <= "
+            "(SELECT id FROM events WHERE level=? ORDER BY id DESC LIMIT 1 OFFSET ?)",
+            (level, level, KEEP_LINES.get(level, KEEP_OTHER)))
         self.db.commit()
 
     # --- read side (monitor, summaries) ---------------------------------
